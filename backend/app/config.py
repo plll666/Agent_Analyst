@@ -1,5 +1,6 @@
 from functools import lru_cache
 
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -29,6 +30,8 @@ class Settings(BaseSettings):
     pdf_max_pages: int = 200
     pdf_timeout_seconds: int = 30
     import_storage_dir: str = "data/requirement-imports"
+    worker_lease_seconds: int = 45
+    worker_heartbeat_seconds: int = 10
     storage_backend: str = "s3"
     s3_endpoint_url: str | None = None
     s3_region: str = "us-east-1"
@@ -41,6 +44,16 @@ class Settings(BaseSettings):
     s3_read_timeout_seconds: int = 30
     s3_max_attempts: int = 3
     llm_max_input_chars: int = 200_000
+
+    @model_validator(mode="after")
+    def validate_lease_intervals(self):
+        """Leave margin for heartbeat delay before expiring an attempt."""
+        if (
+            self.worker_heartbeat_seconds <= 0
+            or self.worker_lease_seconds <= 2 * self.worker_heartbeat_seconds
+        ):
+            raise ValueError("Worker lease must exceed twice its positive heartbeat interval")
+        return self
 
 
 @lru_cache
