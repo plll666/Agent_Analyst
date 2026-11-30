@@ -1,3 +1,4 @@
+import hashlib
 import uuid
 from datetime import datetime
 
@@ -7,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database.models import Project, Requirement
 from app.domain.importing import rebuild_fragments
+from app.errors import ApiError
 
 
 async def create(
@@ -87,16 +89,32 @@ async def add_requirement_version(
     source_import_id: uuid.UUID | None = None,
     source_modified: bool = False,
     fragments: list[dict] | None = None,
+    base_requirement_id: uuid.UUID | None = None,
+    origin: str = "MANUAL",
+    restored_from_id: uuid.UUID | None = None,
 ) -> Requirement | None:
     """Добавить версию требования и сделать её текущей.
 
-    Строка проекта блокируется: уникального индекса на ``(project_id, version)`` нет,
-    без блокировки параллельные вызовы выдали бы одну версию.
+    Блокировка проекта сериализует проверку базовой версии и выдачу номера.
+    Ограничения БД дополнительно защищают уникальность номера и текущей версии.
     """
     locked = await session.scalar(select(Project).where(Project.id == project_id).with_for_update())
     if locked is None:
         return None
 
+    previous = await current_requirement(session, project_id)
+    if (previous.id if previous else None) != base_requirement_id:
+        raise ApiError(
+            409,
+            "REQUIREMENT_VERSION_CONFLICT",
+            "Требования уже изменены другим участником",
+            {
+                "current_requirement_id": str(previous.id) if previous else None,
+                "current_version": previous.version if previous else None,
+            },
+        )
+    if previous and previous.raw_text == raw_text and previous.source_import_id == source_import_id:
+        return previous
     current = await session.scalar(
         select(func.max(Requirement.version)).where(Requirement.project_id == project_id)
     )
@@ -111,10 +129,16 @@ async def add_requirement_version(
         id=uuid.uuid4(),
         project_id=project_id,
         version=next_version,
+        parent_requirement_id=previous.id if previous else None,
+        origin=origin,
+        restored_from_id=restored_from_id,
+        text_sha256=hashlib.sha256(raw_text.encode("utf-8")).hexdigest(),
         raw_text=raw_text,
         source_import_id=source_import_id,
         source_modified=source_modified,
-        fragments=fragments if fragments is not None else [item.model_dump() for item in rebuild_fragments(raw_text)],
+        fragments=fragments
+        if fragments is not None
+        else [item.model_dump() for item in rebuild_fragments(raw_text)],
         is_current=True,
         created_by=created_by,
         created_at=datetime.now().astimezone(),
