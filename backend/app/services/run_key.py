@@ -47,6 +47,13 @@ def analysis_config_snapshot(reasoning: bool | None) -> dict[str, Any]:
     llm = LLMSettings.from_env()
     engine = EngineSettings.from_env()
     return {
+        "schema_version": 2,
+        "kind": "analysis",
+        "agent": {
+            "max_rebuilds": MAX_REBUILDS,
+            "build_attempts": llm.max_attempts,
+            "explanation_attempts": llm.max_attempts,
+        },
         "prompts": {
             "modeling": MODELING_PROMPT_VERSION,
             "explanation": EXPLANATION_PROMPT_VERSION,
@@ -57,6 +64,12 @@ def analysis_config_snapshot(reasoning: bool | None) -> dict[str, Any]:
         "llm": {
             "model": llm.model,
             "config_id": llm_config_id(llm),
+            "provider_ref": provider_ref(llm),
+            "timeout_seconds": llm.timeout_seconds,
+            "transport_retries": llm.transport_retries,
+            "transport_backoff_seconds": llm.transport_backoff_seconds,
+            "reasoning_supported": llm.reasoning_supported,
+            "configured_reasoning_effort": llm.reasoning_effort,
             "reasoning": reasoning,
             "reasoning_effort": llm.reasoning_effort
             if reasoning
@@ -112,6 +125,7 @@ def analysis_input_key(
     requirement_id: uuid.UUID,
     requirement_text: str,
     reasoning: bool | None,
+    snapshot: dict[str, Any] | None = None,
 ) -> str:
     """Ключ входа итерации агента.
 
@@ -125,39 +139,21 @@ def analysis_input_key(
     Returns:
         Строка ``sha256:<hex>``.
     """
-    llm = LLMSettings.from_env()
-    engine = EngineSettings.from_env()
+    config = dict(snapshot if snapshot is not None else analysis_config_snapshot(reasoning))
+    config["input"] = {
+        "project_id": str(project_id),
+        "requirement_id": str(requirement_id),
+        "text_sha256": text_digest(requirement_text),
+    }
     return compute_input_key(
         {
-            "algorithm": KEY_ALGORITHM_VERSION,
+            "algorithm": "input-key-2",
             "project_id": str(project_id),
             "requirement": {
                 "id": str(requirement_id),
                 "text_sha256": text_digest(requirement_text),
             },
-            "model_schema": MODEL_SCHEMA_VERSION,
-            "prompts": {
-                "modeling": MODELING_PROMPT_VERSION,
-                "explanation": EXPLANATION_PROMPT_VERSION,
-            },
-            "agent": {
-                "logic": AGENT_LOGIC_VERSION,
-                "max_rebuilds": MAX_REBUILDS,
-                "build_attempts": llm.max_attempts,
-                "explanation_attempts": llm.max_attempts,
-            },
-            "llm": {
-                "config_id": llm_config_id(llm),
-                "model": llm.model,
-                "generation": {
-                    **GENERATION_SETTINGS,
-                    "structured_mode": llm.structured_mode,
-                    "reasoning_effort": llm.reasoning_effort,
-                },
-                "reasoning": reasoning,
-                "max_input_chars": get_settings().llm_max_input_chars,
-            },
-            "engine": _engine_part(engine),
+            "configuration": config,
         }
     )
 
@@ -198,4 +194,49 @@ def _engine_part(engine: EngineSettings) -> dict[str, Any]:
         "timeout_seconds": engine.timeout_seconds,
         "state_limit": engine.state_limit,
         "workers": engine.workers,
+    }
+
+
+def provider_ref(settings: LLMSettings) -> str:
+    """Resolve immutable provider profile separately from generation budgets and secrets."""
+    return (
+        "sha256:"
+        + hashlib.sha256(
+            canonical_json(
+                {
+                    "base_url": settings.base_url,
+                    "model": settings.model,
+                    "revision": os.getenv("LLM_CONFIGURATION_VERSION", "1"),
+                }
+            )
+        ).hexdigest()
+    )
+
+
+def executable_snapshot(snapshot: dict[str, Any]) -> bool:
+    """Check code/provider identity while preserving saved execution parameters."""
+    current = analysis_config_snapshot(snapshot.get("llm", {}).get("reasoning"))
+    return (
+        snapshot.get("schema_version") == 2
+        and all(
+            snapshot.get(key) == current.get(key)
+            for key in ("prompts", "agent_logic", "model_schema")
+        )
+        and snapshot.get("llm", {}).get("provider_ref") == current["llm"]["provider_ref"]
+        and all(
+            snapshot.get("engine", {}).get(key) == current["engine"][key]
+            for key in ("compiler", "parser", "version")
+        )
+    )
+
+
+def bind_input(snapshot: dict[str, Any], project_id: uuid.UUID, requirement: Any) -> dict[str, Any]:
+    """Bind exact immutable input to the persisted execution snapshot."""
+    return {
+        **snapshot,
+        "input": {
+            "project_id": str(project_id),
+            "requirement_id": str(requirement.id),
+            "text_sha256": text_digest(requirement.raw_text),
+        },
     }

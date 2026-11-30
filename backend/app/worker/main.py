@@ -36,7 +36,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.agent.explainer import explain_result
-from app.agent.llm import LLMClient, LLMError, LLMSettings, client_from_env
+from app.agent.llm import LLMClient, LLMError, LLMSettings, OpenAILLMClient, client_from_env
 from app.agent.orchestrator import (
     ENGINE_WHEN_AGENT_FAILED,
     AgentEvent,
@@ -68,7 +68,7 @@ from app.domain.verification import (
     VerificationStatus,
 )
 from app.repositories import runs
-from app.services.run_key import analysis_input_key
+from app.services.run_key import analysis_input_key, executable_snapshot
 from app.services.storage import StorageUnavailable
 from app.worker.artifacts import (
     DurableArtifactStore,
@@ -203,22 +203,39 @@ async def _run_agent_iteration(
         raise CheckBehaviorError(str(missing)) from missing
 
     async with session_scope(sessionmaker) as session:
-        expected_key = await session.scalar(
-            select(Verification.input_key).where(Verification.id == identifier)
-        )
+        stored_run = await session.get(Verification, identifier)
+        expected_key = stored_run.input_key
+        snapshot = stored_run.run_config
     if expected_key and context.requirement_id and context.requirement_text:
-        actual_key = analysis_input_key(
-            project_id=context.project_id,
-            requirement_id=context.requirement_id,
-            requirement_text=context.requirement_text,
-            reasoning=reasoning,
-        )
-        if actual_key != expected_key:
-            return await _fail_without_llm(
-                sessionmaker,
-                context,
-                "Конфигурация анализа изменилась после постановки задачи; запустите анализ заново",
+        if (
+            not snapshot
+            or not executable_snapshot(snapshot)
+            or analysis_input_key(
+                project_id=context.project_id,
+                requirement_id=context.requirement_id,
+                requirement_text=context.requirement_text,
+                reasoning=reasoning,
+                snapshot=snapshot,
             )
+            != expected_key
+        ):
+            async with session_scope(sessionmaker) as session:
+                row = await session.get(Verification, identifier)
+                row.reason_code = "CONFIGURATION_UNAVAILABLE"
+            await _finalize_crashed(
+                sessionmaker, identifier, "Сохранённая конфигурация недоступна этому воркеру"
+            )
+            return str(VerificationStatus.ENGINE_ERROR)
+        engine = snapshot["engine"]
+        checker = ModelChecker(
+            replace(
+                EngineSettings.from_env(),
+                timeout_seconds=engine["timeout_seconds"],
+                state_limit=engine["state_limit"],
+                workers=engine["workers"],
+            )
+        )
+        reasoning = snapshot["llm"]["reasoning"]
 
     if client is None:
         return await _fail_without_llm(sessionmaker, context)
@@ -325,6 +342,22 @@ async def _run_agent_iteration(
             )
 
     settings = LLMSettings.from_env()
+    if snapshot and snapshot.get("schema_version") == 2:
+        llm = snapshot["llm"]
+        settings = replace(
+            settings,
+            timeout_seconds=llm["timeout_seconds"],
+            max_attempts=snapshot["agent"]["build_attempts"],
+            structured_mode=llm["structured_mode"],
+            transport_retries=llm["transport_retries"],
+            transport_backoff_seconds=llm["transport_backoff_seconds"],
+            reasoning_effort=llm["configured_reasoning_effort"],
+            reasoning_supported=llm["reasoning_supported"],
+        )
+    owned_client = None
+    if snapshot and snapshot.get("schema_version") == 2:
+        owned_client = OpenAILLMClient(settings)
+        client = owned_client
     limits = CycleLimits(
         build_attempts=settings.max_attempts,
         max_rebuilds=MAX_REBUILDS,
@@ -339,16 +372,20 @@ async def _run_agent_iteration(
     )
     logger.info("прогон %s: профиль генерации %s", identifier, generation.fingerprint())
 
-    iteration = await run_iteration(
-        client=client,
-        requirement_text=context.requirement_text,
-        check_property=check_property,
-        limits=limits,
-        on_model=on_model,
-        reasoning=reasoning,
-        emit_stage=emit_stage,
-        generation=generation,
-    )
+    try:
+        iteration = await run_iteration(
+            client=client,
+            requirement_text=context.requirement_text,
+            check_property=check_property,
+            limits=limits,
+            on_model=on_model,
+            reasoning=reasoning,
+            emit_stage=emit_stage,
+            generation=generation,
+        )
+    finally:
+        if owned_client is not None:
+            await owned_client.aclose()
 
     if artifacts:
         await save_artifact_rows(sessionmaker, context, list(artifacts.values()))
