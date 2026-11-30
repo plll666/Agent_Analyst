@@ -38,6 +38,7 @@ from app.services.idempotency import Operation
 from app.services.run_key import (
     analysis_config_snapshot,
     analysis_input_key,
+    bind_input,
     model_check_config_snapshot,
     model_check_input_key,
 )
@@ -453,11 +454,13 @@ async def start_analysis(
     _assert_llm_configured()
 
     await _assert_reasoning_supported(payload.reasoning)
+    snapshot = bind_input(analysis_config_snapshot(payload.reasoning), project_id, requirement)
     input_key = analysis_input_key(
         project_id=project_id,
         requirement_id=requirement.id,
         requirement_text=requirement.raw_text,
         reasoning=payload.reasoning,
+        snapshot=snapshot,
     )
     if not payload.force_recompute:
         await session.execute(
@@ -483,17 +486,15 @@ async def start_analysis(
             None,
         )
         active = next(
-            (
-                row
-                for row in matching
-                if row.execution_status in {"QUEUED", "RUNNING", "CANCELLING"}
-            ),
+            (row for row in matching if row.execution_status in {"QUEUED", "RUNNING"}),
             None,
         )
-        selected = reusable or active
+        if active is None and any(row.execution_status == "CANCELLING" for row in matching):
+            raise ApiError(409, "RUN_CANCELLING", "Совпадающий прогон отменяется")
+        selected = active or reusable
         if selected is not None:
             response.status_code = 200
-            mode = "REUSED" if reusable is not None else "IN_PROGRESS"
+            mode = "IN_PROGRESS" if active is not None else "REUSED"
             result = _verification_out(selected)
             result["submission"] = {
                 "mode": mode,
@@ -513,7 +514,7 @@ async def start_analysis(
         requirement_id=requirement.id,
         reasoning=payload.reasoning,
         input_key=input_key,
-        run_config=analysis_config_snapshot(payload.reasoning),
+        run_config=snapshot,
     )
     audit(session, project_id, user.id, "analysis.started", pending.id)
     result = _verification_out(pending)
@@ -587,6 +588,7 @@ async def answer_analysis(
     )
     if clarified is None:
         raise ApiError(404, NOT_FOUND, "Проект не найден")
+    snapshot = bind_input(analysis_config_snapshot(record.reasoning), project_id, clarified)
     pending = await runs.create_pending_verification(
         session,
         project_id=project_id,
@@ -600,8 +602,9 @@ async def answer_analysis(
             requirement_id=clarified.id,
             requirement_text=clarified.raw_text,
             reasoning=record.reasoning,
+            snapshot=snapshot,
         ),
-        run_config=analysis_config_snapshot(record.reasoning),
+        run_config=snapshot,
     )
     audit(session, project_id, user.id, "analysis.answered", pending.id)
     result = _verification_out(pending)
