@@ -71,6 +71,30 @@ class Project(Base):
     __table_args__ = (Index("ix_projects_owner_id", "owner_id"),)
 
 
+class ProjectMember(Base):
+    __tablename__ = "project_members"
+    project_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), primary_key=True
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    role: Mapped[str] = mapped_column(String(10))
+    joined_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    __table_args__ = (CheckConstraint("role IN ('EDITOR', 'VIEWER')", name="member_role"),)
+
+
+class ProjectAction(Base):
+    __tablename__ = "project_actions"
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
+    actor_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"))
+    action: Mapped[str] = mapped_column(String(40))
+    entity_id: Mapped[uuid.UUID] = mapped_column()
+    occurred_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    __table_args__ = (Index("ix_project_actions_project_id", "project_id"),)
+
+
 class RequirementImport(Base):
     """Загруженный файл требования: извлечённый текст и фрагменты.
 

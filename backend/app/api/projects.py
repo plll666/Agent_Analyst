@@ -13,6 +13,7 @@ from app.db import get_session
 from app.domain.importing import rebuild_fragments
 from app.errors import FORBIDDEN, NOT_FOUND, ApiError
 from app.repositories import projects
+from app.services.access import audit, require_project, role_for
 
 router = APIRouter(tags=["projects"])
 
@@ -29,6 +30,10 @@ class RequirementIn(BaseModel):
 
 
 class ProjectOut(BaseModel):
+    owner_id: str
+    my_role: str
+    current_requirement_id: str | None
+    permissions: dict[str, bool]
     id: str
     name: str
     description: str | None
@@ -53,8 +58,22 @@ class RequirementOut(BaseModel):
     fragments: list[dict] = Field(default_factory=list)
 
 
-def _project_out(project: Project) -> ProjectOut:
+async def _project_out(project: Project, session: AsyncSession, user: User) -> ProjectOut:
+    role = await role_for(session, project, user.id)
+    current = await projects.current_requirement(session, project.id)
     return ProjectOut(
+        owner_id=str(project.owner_id),
+        my_role=role,
+        current_requirement_id=str(current.id) if current else None,
+        permissions={
+            "read": True,
+            "edit_project": role == "OWNER",
+            "manage_members": role == "OWNER",
+            "edit_requirements": role != "VIEWER",
+            "run_analysis": role != "VIEWER",
+            "cancel_analysis": role != "VIEWER",
+            "download_files": True,
+        },
         id=str(project.id),
         name=project.name,
         description=project.description,
@@ -90,12 +109,8 @@ async def _requirement_out(requirement: Requirement, session: AsyncSession) -> R
 
 
 async def _owned_project(session: AsyncSession, project_id: uuid.UUID, user: User) -> Project:
-    """Проект с проверкой владельца: чужой даёт 403, отсутствующий — 404."""
-    await _assert_project_exists(session, project_id)
-    project = await projects.get_for_owner(session, project_id, user.id)
-    if project is None:
-        raise ApiError(403, FORBIDDEN, "Проект принадлежит другому пользователю")
-    return project
+    """Read access for owner and members."""
+    return await require_project(session, project_id, user.id)
 
 
 async def _assert_project_exists(session: AsyncSession, project_id: uuid.UUID) -> None:
@@ -111,7 +126,7 @@ async def list_projects(
 ) -> dict[str, list[ProjectOut]]:
     """Проекты текущего пользователя."""
     owned = await projects.list_for_owner(session, user.id)
-    return {"items": [_project_out(item) for item in owned]}
+    return {"items": [await _project_out(item, session, user) for item in owned]}
 
 
 @router.post("/projects", status_code=status.HTTP_201_CREATED, response_model=ProjectOut)
@@ -127,7 +142,7 @@ async def create_project(
         name=payload.name,
         description=payload.description,
     )
-    return _project_out(created)
+    return await _project_out(created, session, user)
 
 
 @router.get("/projects/{project_id}", response_model=ProjectOut)
@@ -137,7 +152,7 @@ async def get_project(
     user: Annotated[User, Depends(get_current_user)],
 ) -> ProjectOut:
     """Проект по id: чужой — 403, несуществующий — 404."""
-    return _project_out(await _owned_project(session, project_id, user))
+    return await _project_out(await _owned_project(session, project_id, user), session, user)
 
 
 @router.patch("/projects/{project_id}", response_model=ProjectOut)
@@ -148,7 +163,7 @@ async def update_project(
     user: Annotated[User, Depends(get_current_user)],
 ) -> ProjectOut:
     """Переименовать проект и тронуть updated_at."""
-    await _assert_project_exists(session, project_id)
+    await require_project(session, project_id, user.id, "owner", lock=True)
     updated = await projects.update(
         session,
         project_id,
@@ -158,7 +173,7 @@ async def update_project(
     )
     if updated is None:
         raise ApiError(403, FORBIDDEN, "Проект принадлежит другому пользователю")
-    return _project_out(updated)
+    return await _project_out(updated, session, user)
 
 
 @router.get("/projects/{project_id}/requirements")
@@ -186,7 +201,7 @@ async def add_requirement(
     user: Annotated[User, Depends(get_current_user)],
 ) -> RequirementOut:
     """Новая версия требования; прежние остаются неизменными."""
-    await _owned_project(session, project_id, user)
+    await require_project(session, project_id, user.id, "write", lock=True)
     if not payload.raw_text.strip():
         raise ApiError(422, "VALIDATION_ERROR", "Текст требования не должен быть пустым")
     if len(payload.raw_text) > get_settings().import_max_text_chars:
@@ -217,6 +232,8 @@ async def add_requirement(
         raise ApiError(404, NOT_FOUND, "Проект не найден")
     if created.id == payload.base_requirement_id:
         response.status_code = 200
+    if created.id != payload.base_requirement_id:
+        audit(session, project_id, user.id, "requirement.created", created.id)
     return await _requirement_out(created, session)
 
 
@@ -258,7 +275,7 @@ async def restore_requirement(
     user: Annotated[User, Depends(get_current_user)],
 ) -> RequirementOut:
     """Восстановить исторический текст новой версией с проверкой базы."""
-    await _owned_project(session, project_id, user)
+    await require_project(session, project_id, user.id, "write", lock=True)
     source = await session.get(Requirement, requirement_id)
     if source is None or source.project_id != project_id:
         raise ApiError(404, NOT_FOUND, "Версия не найдена в этом проекте")
@@ -278,4 +295,6 @@ async def restore_requirement(
         raise ApiError(404, NOT_FOUND, "Проект не найден")
     if created.id == payload.base_requirement_id:
         response.status_code = 200
+    if created.id != payload.base_requirement_id:
+        audit(session, project_id, user.id, "requirement.restored", created.id)
     return await _requirement_out(created, session)

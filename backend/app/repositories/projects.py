@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database.models import Project, Requirement
 from app.domain.importing import rebuild_fragments
 from app.errors import ApiError
+from app.services.access import accessible_projects
 
 
 async def create(
@@ -37,7 +38,7 @@ async def list_for_owner(session: AsyncSession, owner_id: uuid.UUID) -> list[Pro
     """Проекты владельца, свежие сверху: так фронт рисует список без пересортировки."""
     statement = (
         select(Project)
-        .where(Project.owner_id == owner_id)
+        .where(accessible_projects(owner_id))
         .order_by(Project.updated_at.desc(), Project.name.asc())
     )
     return list(await session.scalars(statement))
@@ -47,7 +48,7 @@ async def get_for_owner(
     session: AsyncSession, project_id: uuid.UUID, owner_id: uuid.UUID
 ) -> Project | None:
     """Проект по id и владельцу; ``None`` означает и «нет», и «чужой»."""
-    statement = select(Project).where(Project.id == project_id, Project.owner_id == owner_id)
+    statement = select(Project).where(Project.id == project_id, accessible_projects(owner_id))
     return await session.scalar(statement)
 
 
@@ -61,7 +62,7 @@ async def update(
 ) -> Project | None:
     """Обновить имя и описание, тронув ``updated_at``."""
     project = await get_for_owner(session, project_id, owner_id)
-    if project is None:
+    if project is None or project.owner_id != owner_id:
         return None
     project.name = name
     project.description = description
@@ -73,7 +74,7 @@ async def update(
 async def delete(session: AsyncSession, project_id: uuid.UUID, owner_id: uuid.UUID) -> bool:
     """Удалить проект вместе с требованиями, моделями и прогонами."""
     project = await get_for_owner(session, project_id, owner_id)
-    if project is None:
+    if project is None or project.owner_id != owner_id:
         return False
     await session.delete(project)
     await session.flush()
@@ -155,7 +156,7 @@ async def list_requirements(
     statement = (
         select(Requirement)
         .join(Project, Project.id == Requirement.project_id)
-        .where(Requirement.project_id == project_id, Project.owner_id == owner_id)
+        .where(Requirement.project_id == project_id, accessible_projects(owner_id))
         .order_by(Requirement.version.desc())
     )
     return list(await session.scalars(statement))
@@ -184,6 +185,6 @@ async def get_requirement_for_owner(
     statement = (
         select(Requirement)
         .join(Project, Project.id == Requirement.project_id)
-        .where(Requirement.id == requirement_id, Project.owner_id == owner_id)
+        .where(Requirement.id == requirement_id, accessible_projects(owner_id))
     )
     return await session.scalar(statement)

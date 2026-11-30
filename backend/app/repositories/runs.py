@@ -18,6 +18,7 @@ from app.domain.verification import (
 from app.domain.verification import (
     Verification as DomainVerification,
 )
+from app.services.access import accessible_projects
 
 
 async def create_model_version(
@@ -118,7 +119,7 @@ async def latest_model_version(
     statement = (
         select(ModelVersion)
         .join(Project, Project.id == ModelVersion.project_id)
-        .where(ModelVersion.project_id == project_id, Project.owner_id == owner_id)
+        .where(ModelVersion.project_id == project_id, accessible_projects(owner_id))
         .order_by(ModelVersion.version.desc())
         .limit(1)
     )
@@ -132,7 +133,7 @@ async def list_models_for_owner(
     statement = (
         select(ModelVersion)
         .join(Project, Project.id == ModelVersion.project_id)
-        .where(ModelVersion.project_id == project_id, Project.owner_id == owner_id)
+        .where(ModelVersion.project_id == project_id, accessible_projects(owner_id))
         .order_by(ModelVersion.version.desc())
     )
     return list(await session.scalars(statement))
@@ -184,7 +185,7 @@ async def list_verifications(
     statement = (
         select(Verification)
         .join(Project, Project.id == Verification.project_id)
-        .where(Verification.project_id == project_id, Project.owner_id == owner_id)
+        .where(Verification.project_id == project_id, accessible_projects(owner_id))
         .order_by(Verification.created_at.desc())
     )
     return list(await session.scalars(statement))
@@ -197,7 +198,7 @@ async def get_verification_for_owner(
     statement = (
         select(Verification)
         .join(Project, Project.id == Verification.project_id)
-        .where(Verification.id == verification_id, Project.owner_id == owner_id)
+        .where(Verification.id == verification_id, accessible_projects(owner_id))
     )
     return await session.scalar(statement)
 
