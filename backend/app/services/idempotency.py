@@ -3,6 +3,7 @@
 import hashlib
 import json
 import uuid
+from typing import Any
 
 from fastapi import Request
 from fastapi.responses import JSONResponse
@@ -15,7 +16,9 @@ from app.errors import ApiError
 class Operation:
     """Caller holds the project lock before checking and storing an operation."""
 
-    def __init__(self, request: Request, project_id: uuid.UUID, actor_id: uuid.UUID, body: dict):
+    def __init__(
+        self, request: Request, project_id: uuid.UUID, actor_id: uuid.UUID, body: dict[str, Any]
+    ):
         self.identity = None
         if value := request.headers.get("idempotency-key"):
             try:
@@ -29,7 +32,7 @@ class Operation:
             json.dumps(body, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
         ).hexdigest()
 
-    async def replay(self, session: AsyncSession):
+    async def replay(self, session: AsyncSession) -> JSONResponse | None:
         """Recheck rights before calling; reject reuse with a different request."""
         if self.identity is None:
             return None
@@ -42,7 +45,7 @@ class Operation:
             )
         return JSONResponse(record.response, status_code=record.status_code)
 
-    def save(self, session: AsyncSession, response: dict, status_code: int) -> None:
+    def save(self, session: AsyncSession, response: dict[str, Any], status_code: int) -> None:
         """Store the original response before committing the resource transaction."""
         if self.identity is not None:
             project_id, actor_id, operation, key = self.identity

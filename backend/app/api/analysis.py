@@ -1,6 +1,7 @@
 import asyncio
 import json
 import uuid
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Annotated, Any
 
@@ -22,7 +23,7 @@ from app.agent.llm import (
 from app.api.projects import _owned_project
 from app.auth import get_current_user
 from app.config import get_settings
-from app.database.models import ModelVersion, Requirement, User, VerificationEvent
+from app.database.models import Artifact, ModelVersion, Requirement, User, VerificationEvent
 from app.database.models import Verification as VerificationRecord
 from app.db import get_session, session_scope
 from app.domain.behavioral_model import BehavioralModel
@@ -42,6 +43,7 @@ from app.services.run_key import (
     model_check_config_snapshot,
     model_check_input_key,
 )
+from app.services.storage import ObjectMissingError, StorageUnavailableError, verified_file
 
 router = APIRouter(tags=["analysis"])
 
@@ -151,7 +153,7 @@ async def _active_stages(session: AsyncSession, record: VerificationRecord) -> l
     )
     latest: dict[str, dict[str, Any]] = {}
     for event in events:
-        if event.stage_id not in latest and "stage" in event.data:
+        if event.stage_id is not None and event.stage_id not in latest and "stage" in event.data:
             latest[event.stage_id] = event.data["stage"]
     return [stage for stage in latest.values() if stage.get("state") == "RUNNING"]
 
@@ -271,7 +273,7 @@ async def stream_events(
         raise ApiError(422, VALIDATION_ERROR, "Неверный курсор событий")
     await session.commit()
 
-    async def events():
+    async def events() -> AsyncIterator[str]:
         current = cursor
         last_heartbeat = asyncio.get_running_loop().time()
         while not await request.is_disconnected():
@@ -337,6 +339,7 @@ async def cancel_analysis(
     record = await session.scalar(
         select(VerificationRecord).where(VerificationRecord.id == verification_id).with_for_update()
     )
+    assert record is not None
     if record.execution_status in {"COMPLETED", "FAILED"}:
         raise ApiError(409, RUN_ALREADY_FINISHED, "Прогон уже завершён")
     if record.execution_status == "CANCELLED":
@@ -371,6 +374,7 @@ async def cancel_analysis(
 
 @router.post(
     "/projects/{project_id}/verifications",
+    response_model=None,
     status_code=status.HTTP_201_CREATED,
 )
 async def start_verification(
@@ -378,7 +382,7 @@ async def start_verification(
     request: Request,
     session: Annotated[AsyncSession, Depends(get_session)],
     user: Annotated[User, Depends(get_current_user)],
-) -> dict[str, Any]:
+) -> dict[str, Any] | Response:
     """Создать прогон в статусе ``PENDING`` и поставить его в очередь.
 
     Проверку выполняет воркер, а не этот запрос. Очередь пополняется после коммита,
@@ -446,7 +450,9 @@ async def _resolve_requirement(
     return found
 
 
-@router.post("/projects/{project_id}/analyses", status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/projects/{project_id}/analyses", status_code=status.HTTP_201_CREATED, response_model=None
+)
 async def start_analysis(
     project_id: uuid.UUID,
     request: Request,
@@ -454,7 +460,7 @@ async def start_analysis(
     response: Response,
     session: Annotated[AsyncSession, Depends(get_session)],
     user: Annotated[User, Depends(get_current_user)],
-) -> dict[str, Any]:
+) -> dict[str, Any] | Response:
     """Запустить итерацию агента.
 
     Агент строит модель по тексту требования, проверяет её детерминированным
@@ -496,16 +502,16 @@ async def start_analysis(
             .order_by(VerificationRecord.created_at.desc())
         )
         matching = list(prior)
-        reusable = next(
-            (
-                row
-                for row in matching
-                if row.execution_status == "COMPLETED"
-                and row.status in {"PROPERTY_HOLDS", "PROPERTY_VIOLATED"}
-                and row.root_cause != "AGENT_ERROR"
-            ),
-            None,
-        )
+        reusable = None
+        for candidate in matching:
+            if (
+                candidate.execution_status == "COMPLETED"
+                and candidate.status in {"PROPERTY_HOLDS", "PROPERTY_VIOLATED"}
+                and candidate.root_cause != "AGENT_ERROR"
+                and await _artifacts_present(session, candidate)
+            ):
+                reusable = candidate
+                break
         active = next(
             (row for row in matching if row.execution_status in {"QUEUED", "RUNNING"}),
             None,
@@ -553,6 +559,7 @@ async def start_analysis(
 
 @router.post(
     "/projects/{project_id}/analyses/{verification_id}/answer",
+    response_model=None,
     status_code=status.HTTP_201_CREATED,
 )
 async def answer_analysis(
@@ -562,7 +569,7 @@ async def answer_analysis(
     payload: AnalysisAnswerIn,
     session: Annotated[AsyncSession, Depends(get_session)],
     user: Annotated[User, Depends(get_current_user)],
-) -> dict[str, Any]:
+) -> dict[str, Any] | Response:
     """Ответить на вопрос агента и начать следующую итерацию.
 
     Ответ не правит модель: он дополняет текст требования, и агент строит по
@@ -740,7 +747,9 @@ async def build_model(
     return _model_out(record)
 
 
-async def _deliver_after_commit(enqueue, verification_id: str, **kwargs) -> None:
+async def _deliver_after_commit(
+    enqueue: Callable[..., Awaitable[None]], verification_id: str, **kwargs: Any
+) -> None:
     """Redis failure leaves a valid QUEUED resource and durable delivery intention."""
     import logging
 
@@ -781,3 +790,35 @@ async def _verification_resource(
             {"id": str(author.id), "display_name": author.display_name} if author else None
         )
     return payload
+
+
+async def _artifacts_present(session: AsyncSession, run: VerificationRecord) -> bool:
+    """A historical success is reusable only while its required files are verifiable."""
+    if run.model_version_id is None:
+        return False
+    rows = list(
+        await session.scalars(
+            select(Artifact).where(
+                Artifact.verification_id == run.id,
+                Artifact.model_version_id == run.model_version_id,
+            )
+        )
+    )
+    bundles: dict[tuple[int | None, str], set[str]] = {}
+    for artifact in rows:
+        if artifact.property_id is None:
+            continue
+        bundles.setdefault((artifact.build_index, artifact.property_id), set()).add(artifact.kind)
+    if not bundles or any(
+        not {"tla_spec", "tlc_config", "tlc_output"}.issubset(kinds) for kinds in bundles.values()
+    ):
+        return False
+    try:
+        for artifact in rows:
+            spool = await asyncio.to_thread(
+                verified_file, artifact.storage_uri, artifact.sha256, artifact.size_bytes
+            )
+            spool.close()
+    except (ObjectMissingError, StorageUnavailableError):
+        return False
+    return True

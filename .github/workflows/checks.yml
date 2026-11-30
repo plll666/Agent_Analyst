@@ -1,0 +1,67 @@
+name: Checks
+on:
+  pull_request:
+  push:
+    branches: [develop, main, "feature/sprint-4-backend"]
+permissions:
+  contents: read
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: test-only
+          POSTGRES_DB: analyst_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s
+          --health-timeout 5s --health-retries 12
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+    env:
+      DATABASE_URL: postgresql+asyncpg://postgres:test-only@localhost:5432/analyst_test
+      TEST_DATABASE_URL: postgresql+asyncpg://postgres:test-only@localhost:5432/analyst_test
+      REDIS_URL: redis://localhost:6379/0
+      STORAGE_BACKEND: local
+      LLM_API_KEY: ""
+      TLA_TOOLS_JAR: /tmp/tla2tools.jar
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.13.0"
+          python-version: "3.12"
+          enable-cache: true
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - run: uv sync --frozen
+      - run: curl --fail --location --retry 3 https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar --output "$TLA_TOOLS_JAR"
+      - run: uv run ruff check app
+      - run: uv run mypy app
+      - run: uv run alembic upgrade head
+      - run: uv run pytest
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build

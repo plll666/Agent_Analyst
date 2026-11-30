@@ -25,6 +25,7 @@ import contextlib
 import logging
 import os
 import uuid
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -69,14 +70,14 @@ from app.domain.verification import (
 )
 from app.repositories import runs
 from app.services.run_key import analysis_input_key, executable_snapshot
-from app.services.storage import StorageUnavailable
+from app.services.storage import StorageUnavailableError
 from app.worker.artifacts import (
     DurableArtifactStore,
     LocalArtifactStore,
     RunArtifacts,
     StoredArtifact,
 )
-from app.worker.leases import LeaseLost, ownership, session_scope
+from app.worker.leases import LeaseLostError, ownership, session_scope
 from app.worker.model_checker import EngineSettings, ModelChecker
 from app.worker.repository import (
     AnalysisContext,
@@ -168,7 +169,7 @@ async def run_analysis(
         return await _run_cancellable(
             sessions, identifier, _run_agent_iteration(ctx, identifier, reasoning)
         )
-    except (CheckBehaviorError, LeaseLost):
+    except (CheckBehaviorError, LeaseLostError):
         raise
     except (asyncio.CancelledError, TimeoutError):
         # arq ждёт нас по job_timeout, снятие по рестарту прерывает работу
@@ -204,6 +205,7 @@ async def _run_agent_iteration(
 
     async with session_scope(sessionmaker) as session:
         stored_run = await session.get(Verification, identifier)
+        assert stored_run is not None
         expected_key = stored_run.input_key
         snapshot = stored_run.run_config
     if expected_key and context.requirement_id and context.requirement_text:
@@ -221,6 +223,7 @@ async def _run_agent_iteration(
         ):
             async with session_scope(sessionmaker) as session:
                 row = await session.get(Verification, identifier)
+                assert row is not None
                 row.reason_code = "CONFIGURATION_UNAVAILABLE"
             await _finalize_crashed(
                 sessionmaker, identifier, "Сохранённая конфигурация недоступна этому воркеру"
@@ -279,7 +282,7 @@ async def _run_agent_iteration(
                 model_version_id=context.model_version_id,
                 build_index=active_check.build_index if active_check else 0,
             )
-        except StorageUnavailable:
+        except StorageUnavailableError:
             storage_failed = True
             raise
         for stored in stored_files:
@@ -392,6 +395,7 @@ async def _run_agent_iteration(
     if storage_failed:
         async with session_scope(sessionmaker) as session:
             row = await session.get(Verification, identifier, with_for_update=True)
+            assert row is not None
             row.reason_code = "STORAGE_UNAVAILABLE"
         await _finalize_crashed(sessionmaker, identifier, "Обязательные артефакты не сохранены")
         return str(VerificationStatus.ENGINE_ERROR)
@@ -434,7 +438,7 @@ async def check_behavior(ctx: dict[str, Any], verification_id: str) -> str:
     sessions = ctx[_SESSIONS_KEY]
     try:
         return await _run_cancellable(sessions, identifier, _check_and_save(ctx, identifier))
-    except (CheckBehaviorError, LeaseLost):
+    except (CheckBehaviorError, LeaseLostError):
         raise
     except (asyncio.CancelledError, TimeoutError):
         await _finalize_crashed(
@@ -547,7 +551,7 @@ async def _ensure_not_cancelled(session: AsyncSession, verification_id: uuid.UUI
 async def _run_cancellable(
     sessionmaker: async_sessionmaker[AsyncSession],
     verification_id: uuid.UUID,
-    work: Any,
+    work: Coroutine[Any, Any, str],
 ) -> str:
     """Следить за запросом отмены, пока локальная задача выполняется."""
     try:
@@ -567,7 +571,8 @@ async def _run_cancellable(
                 break
             async with session_scope(sessionmaker) as session:
                 row = await session.get(Verification, verification_id)
-                state = row.execution_status
+                assert row is not None
+                state: str | None = row.execution_status
                 now = asyncio.get_running_loop().time()
                 if now - last_heartbeat >= get_settings().worker_heartbeat_seconds:
                     row.lease_until = datetime.now(UTC) + timedelta(
@@ -625,7 +630,7 @@ async def _finish_cancelled(
         )
         seen: set[str] = set()
         for event in events:
-            if event.stage_id in seen:
+            if event.stage_id is None or event.stage_id in seen:
                 continue
             seen.add(event.stage_id)
             snapshot = event.data.get("stage")
@@ -638,7 +643,9 @@ async def _finish_cancelled(
                     "finished_at": row.finished_at,
                     "duration_ms": max(
                         0, int((row.finished_at - stage.started_at).total_seconds() * 1000)
-                    ),
+                    )
+                    if stage.started_at is not None
+                    else None,
                     "reason_code": "CANCEL_REQUESTED",
                 }
             )
@@ -726,7 +733,7 @@ async def _check_model(
     checker: ModelChecker,
     store: LocalArtifactStore,
     run: RunContext,
-    emit_stage=None,
+    emit_stage: Callable[[Stage], Awaitable[None]] | None = None,
 ) -> VerificationResult:
     """Прогнать движок по каждому свойству, сохранить артефакты и свести результаты."""
     try:
@@ -929,7 +936,7 @@ async def _finalize_stale(
             logger.info("прогон %s уже завершён, свип не трогает", row.id)
             return False
         record = await session.get(Verification, row.id, with_for_update=True)
-        if record.status != VerificationStatus.PENDING:
+        if record is None or record.status != VerificationStatus.PENDING:
             return False
         record.reason_code = "WORKER_LOST"
         await runs.save_result(

@@ -33,8 +33,11 @@ def isolated_storage(monkeypatch, tmp_path):
 
 
 def _database_url() -> str:
-    """URL базы: ``TEST_DATABASE_URL``, иначе общий ``DATABASE_URL``."""
-    return os.environ.get("TEST_DATABASE_URL") or get_settings().database_url
+    """Require a dedicated database; never fall back to the application database."""
+    url = os.environ.get("TEST_DATABASE_URL")
+    if not url:
+        pytest.skip("Set TEST_DATABASE_URL to an isolated migrated test database")
+    return url
 
 
 def _probe_database(url: str) -> str:

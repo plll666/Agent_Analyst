@@ -1,4 +1,4 @@
-"""Извлечение текста требования из TXT и DOCX.
+r"""Извлечение текста требования из TXT и DOCX.
 
 Домен, а не адаптер: здесь только байты файла и готовые фрагменты, без БД и
 без HTTP. Правила из контракта спринта 3, раздел 2.2:
@@ -41,7 +41,7 @@ CONTENT_OMITTED = "CONTENT_OMITTED"
 _W_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
 
-class ImportFailure(Exception):
+class ImportFailure(Exception):  # noqa: N818 - established extraction API
     """Файл не прошёл импорт: код из контракта и сообщение для пользователя."""
 
     def __init__(self, code: str, message: str) -> None:
@@ -329,7 +329,7 @@ def _extract_docx(
 
 
 def _rebase(fragments: list[Fragment], pieces: list[str]) -> None:
-    """Пересчитать смещения фрагментов по склеенному тексту.
+    r"""Пересчитать смещения фрагментов по склеенному тексту.
 
     Фрагменты собираются по одному тексту, но смещения считать удобнее после
     склейки: разделитель ровно ``\\n\\n``, и смещение каждого фрагмента — длина
@@ -347,7 +347,7 @@ def _rebase(fragments: list[Fragment], pieces: list[str]) -> None:
 
 
 def _normalize_newlines(text: str) -> str:
-    """Привести ``\\r\\n`` и ``\\r`` к ``\\n``: фрагменты живут в одном тексте."""
+    r"""Привести ``\\r\\n`` и ``\\r`` к ``\\n``: фрагменты живут в одном тексте."""
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 

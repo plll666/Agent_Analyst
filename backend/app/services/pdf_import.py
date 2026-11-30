@@ -25,7 +25,7 @@ def extract_pdf(data: bytes, max_pages: int, max_chars: int) -> ExtractedDocumen
         count = len(reader.pages)
         if count > max_pages:
             raise ImportFailure("PDF_PAGE_LIMIT", "Превышен лимит страниц PDF")
-        chunks = []
+        chunks: list[str] = []
         fragments = []
         missing = []
         length = 0
@@ -109,7 +109,7 @@ async def extract_pdf_isolated(
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
-        cwd=str(Path(__file__).resolve().parents[2]),
+        cwd=str(Path(__file__).parent.parent.parent),
     )
     try:
         output, _ = await asyncio.wait_for(process.communicate(data), timeout_seconds)

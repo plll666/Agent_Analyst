@@ -76,7 +76,7 @@ async def test_start_analysis_without_provider_is_rejected(
 ) -> None:
     """Без провайдера анализ не запускается: 503 вместо тихого PENDING."""
     monkeypatch.delenv("LLM_API_KEY", raising=False)
-    project_id, _ = await _project_with_requirement(registered)
+    project_id, requirement_id = await _project_with_requirement(registered)
 
     response = await registered.post(f"/api/projects/{project_id}/analyses", json={})
 
@@ -88,7 +88,7 @@ async def test_answer_to_question_starts_next_iteration(
     registered: httpx.AsyncClient, session: Any, enqueued: list[str]
 ) -> None:
     """Ответ дополняет требование и запускает следующую итерацию."""
-    project_id, _ = await _project_with_requirement(registered)
+    project_id, requirement_id = await _project_with_requirement(registered)
     started = await registered.post(f"/api/projects/{project_id}/analyses", json={})
     run_id = started.json()["id"]
 
@@ -106,7 +106,10 @@ async def test_answer_to_question_starts_next_iteration(
 
     response = await registered.post(
         f"/api/projects/{project_id}/analyses/{run_id}/answer",
-        json={"answer": "Нет, отменённую заявку исполнять нельзя"},
+        json={
+            "base_requirement_id": requirement_id,
+            "answer": "Нет, отменённую заявку исполнять нельзя",
+        },
     )
 
     assert response.status_code == 201, response.text
@@ -128,7 +131,7 @@ async def test_blank_answer_is_rejected_before_new_version(
     registered: httpx.AsyncClient, session: Any, enqueued: list[str]
 ) -> None:
     """Ответ из пробелов не должен становиться пустым уточнением в требовании."""
-    project_id, _ = await _project_with_requirement(registered)
+    project_id, requirement_id = await _project_with_requirement(registered)
     started = await registered.post(f"/api/projects/{project_id}/analyses", json={})
     run_id = started.json()["id"]
 
@@ -146,7 +149,7 @@ async def test_blank_answer_is_rejected_before_new_version(
 
     response = await registered.post(
         f"/api/projects/{project_id}/analyses/{run_id}/answer",
-        json={"answer": "  \n\t  "},
+        json={"base_requirement_id": requirement_id, "answer": "  \n\t  "},
     )
 
     assert response.status_code == 422, response.text
@@ -160,12 +163,13 @@ async def test_answer_to_run_without_question_is_rejected(
     registered: httpx.AsyncClient,
 ) -> None:
     """Отвечать не на что: у прогона без вопроса ответа быть не может."""
-    project_id, _ = await _project_with_requirement(registered)
+    project_id, requirement_id = await _project_with_requirement(registered)
     started = await registered.post(f"/api/projects/{project_id}/analyses", json={})
     run_id = started.json()["id"]
 
     response = await registered.post(
-        f"/api/projects/{project_id}/analyses/{run_id}/answer", json={"answer": "Что-то"}
+        f"/api/projects/{project_id}/analyses/{run_id}/answer",
+        json={"base_requirement_id": requirement_id, "answer": "Что-то"},
     )
 
     assert response.status_code == 422, response.text
@@ -176,7 +180,7 @@ async def test_answer_to_agent_model_error_is_rejected(
     registered: httpx.AsyncClient, session: Any
 ) -> None:
     """Ошибку модели агент исправляет сам: вопрос к требованию не принимается."""
-    project_id, _ = await _project_with_requirement(registered)
+    project_id, requirement_id = await _project_with_requirement(registered)
     started = await registered.post(f"/api/projects/{project_id}/analyses", json={})
     run_id = started.json()["id"]
 
@@ -194,7 +198,7 @@ async def test_answer_to_agent_model_error_is_rejected(
 
     response = await registered.post(
         f"/api/projects/{project_id}/analyses/{run_id}/answer",
-        json={"answer": "Нет, исполняться не должна"},
+        json={"base_requirement_id": requirement_id, "answer": "Нет, исполняться не должна"},
     )
 
     assert response.status_code == 422, response.text
@@ -205,10 +209,11 @@ async def test_answer_to_unknown_run_is_not_found(
     registered: httpx.AsyncClient,
 ) -> None:
     """Чужой или несуществующий прогон — 404, а не 500."""
-    project_id, _ = await _project_with_requirement(registered)
+    project_id, requirement_id = await _project_with_requirement(registered)
 
     response = await registered.post(
-        f"/api/projects/{project_id}/analyses/{uuid.uuid4()}/answer", json={"answer": "Уточнение"}
+        f"/api/projects/{project_id}/analyses/{uuid.uuid4()}/answer",
+        json={"base_requirement_id": requirement_id, "answer": "Уточнение"},
     )
 
     assert response.status_code == 404, response.text
@@ -227,7 +232,7 @@ async def test_analysis_passes_reasoning_choice_to_worker(
     registered: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Выбор пользователя уходит в очередь и сохраняется в прогоне."""
-    project_id, _ = await _project_with_requirement(registered)
+    project_id, requirement_id = await _project_with_requirement(registered)
     monkeypatch.setattr(analysis, "detect_reasoning", _capability(True))
     captured: list[dict[str, Any]] = []
 
@@ -249,7 +254,7 @@ async def test_reasoning_is_rejected_when_model_cannot_do_it(
     registered: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Галочку нельзя включить для модели, которая рассуждать не умеет."""
-    project_id, _ = await _project_with_requirement(registered)
+    project_id, requirement_id = await _project_with_requirement(registered)
     monkeypatch.setattr(
         analysis, "detect_reasoning", _capability(False, "провайдер не принимает режим")
     )

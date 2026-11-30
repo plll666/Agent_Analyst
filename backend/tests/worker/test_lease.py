@@ -8,7 +8,7 @@ import pytest
 
 from app.database.models import Verification
 from app.database.session import session_scope as database_scope
-from app.worker.leases import LeaseLost, ownership, session_scope
+from app.worker.leases import LeaseLostError, ownership, session_scope
 from app.worker.main import CheckBehaviorError, _run_cancellable
 
 pytestmark = pytest.mark.integration
@@ -45,7 +45,7 @@ async def test_stale_token_and_expired_lease_cannot_write(sessions, seeded_run) 
         row.lease_until = datetime.now(UTC) + timedelta(seconds=60)
     marker = ownership.set((seeded_run.verification_id, uuid.uuid4()))
     try:
-        with pytest.raises(LeaseLost):
+        with pytest.raises(LeaseLostError):
             async with session_scope(sessions) as session:
                 row = await session.get(Verification, seeded_run.verification_id)
                 row.business_summary = "STALE"
@@ -53,7 +53,7 @@ async def test_stale_token_and_expired_lease_cannot_write(sessions, seeded_run) 
         async with database_scope(sessions) as session:
             row = await session.get(Verification, seeded_run.verification_id)
             row.lease_until = datetime.now(UTC) - timedelta(seconds=1)
-        with pytest.raises(LeaseLost):
+        with pytest.raises(LeaseLostError):
             async with session_scope(sessions):
                 pass
     finally:

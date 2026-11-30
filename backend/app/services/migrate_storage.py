@@ -4,16 +4,17 @@ import argparse
 import asyncio
 import json
 from pathlib import Path
+from typing import Any, cast
 
 from sqlalchemy import select
 
 from app.config import get_settings
 from app.database.models import Artifact, RequirementImport
 from app.database.session import create_engine_and_sessionmaker, session_scope
-from app.services.storage import ObjectMissing, S3ObjectStore, StorageUnavailable, verify
+from app.services.storage import ObjectMissingError, S3ObjectStore, StorageUnavailableError, verify
 
 
-async def migrate(*, dry_run: bool) -> list[dict]:
+async def migrate(*, dry_run: bool) -> list[dict[str, Any]]:
     """Upload and verify before atomically replacing each database reference."""
     engine, sessions = create_engine_and_sessionmaker()
     report = []
@@ -25,6 +26,9 @@ async def migrate(*, dry_run: bool) -> list[dict]:
             for identifier in identifiers:
                 async with session_scope(sessions) as session:
                     row = await session.get(model, identifier, with_for_update=True)
+                    row = cast(RequirementImport | Artifact | None, row)
+                    if row is None:
+                        continue
                     entry = {"kind": model.__tablename__, "id": str(identifier)}
                     report.append(entry)
                     try:
@@ -40,15 +44,19 @@ async def migrate(*, dry_run: bool) -> list[dict]:
                         if dry_run:
                             entry["status"] = "WOULD_MIGRATE"
                             continue
+                        assert store is not None
                         suffix = "source" if model is RequirementImport else "artifact"
-                        key = f"projects/{row.project_id}/migrated/{model.__tablename__}/{identifier}/{suffix}"
+                        key = (
+                            f"projects/{row.project_id}/migrated/{model.__tablename__}/"
+                            f"{identifier}/{suffix}"
+                        )
                         uri = await asyncio.to_thread(store.put, key, data)
                         await asyncio.to_thread(store.read, uri, row.sha256, row.size_bytes)
                         row.storage_uri = uri
                         entry["status"] = "MIGRATED"
-                    except (FileNotFoundError, ObjectMissing):
+                    except (FileNotFoundError, ObjectMissingError):
                         entry["status"] = "MISSING"
-                    except (OSError, StorageUnavailable):
+                    except (OSError, StorageUnavailableError):
                         entry["status"] = "FAILED"
         return report
     finally:

@@ -14,7 +14,7 @@
 | Фоновые задачи | arq + Redis 7 |
 | БД | PostgreSQL 16 |
 | Model Checker | TLC из TLA+ Tools 1.7.4, Java 21 (в образе воркера) |
-| Артефакты | локальный каталог воркера (`var/artifacts`); MinIO в compose поднят профилем `storage`, но пока не подключён |
+| Артефакты | приватное S3-совместимое хранилище; локальный MinIO в стандартном Compose |
 | Управление зависимостями | uv |
 
 ## Два запуска фронта
@@ -33,7 +33,7 @@ cd frontend && npm run dev:mock   # демо-доступы: analyst@example.com
 ```
 
 MSW перехватывает запросы в браузере, бэкенд не нужен. Ответы берутся из
-контракта `docs/API_CONTRACT.md`, поэтому фронт можно дописывать, пока API пишут.
+[контракта спринта 4](docs/SPRINT_4_CONTRACT.md), поэтому фронт можно дописывать, пока API пишут.
 
 Проверить реакцию на `401` можно вручную: удалите cookie `session` в devtools —
 следующий запрос вернёт `401`, фронт покажет тост и вернёт на `/login` с сохранением
@@ -45,7 +45,7 @@ MSW перехватывает запросы в браузере, бэкенд 
 docker compose up -d --build --wait   # ждёт healthcheck API и фронта
 ```
 
-Поднимает postgres, redis, backend, worker и продакшен-фронт в nginx. Фронт
+Поднимает postgres, redis, MinIO, backend, worker и продакшен-фронт в nginx. Фронт
 собран без моков и ходит в бэкенд по `/api` — тот же origin, CORS не нужен.
 
 Демо-пользователей в базе нет: заведите аккаунт формой регистрации на `/login`
@@ -121,3 +121,33 @@ cd frontend && npm run build
 docker compose exec postgres psql -U agent_analyst -d agent_analyst
 docker compose logs -f backend
 ```
+
+
+## Backend спринта 4
+
+Контракт: [SPRINT_4_CONTRACT.md](docs/SPRINT_4_CONTRACT.md), версия sprint4-contract-4.
+При сохранении версии передавайте `base_requirement_id` (null только для первой).
+Конфликт возвращает 409 с текущей версией. Запуски и уточнения поддерживают
+`Idempotency-Key: UUID`; повторяйте тот же ключ после транспортного сбоя.
+
+Новые файлы сохраняются в S3, чтение прежних локальных ссылок поддерживается.
+MinIO собирается из зафиксированного исходного релиза, поскольку прежние публичные
+образы недоступны. Первая сборка требует загрузки Go-зависимостей.
+Для локального запуска API вне Compose задайте `S3_ENDPOINT_URL=http://localhost:9000`.
+`STORAGE_BACKEND=local` предназначен для изолированных тестов.
+
+Перенос старых файлов, из каталога backend:
+
+```bash
+uv run python -m app.services.migrate_storage          # dry-run
+uv run python -m app.services.migrate_storage --apply  # перенос с проверкой SHA-256
+```
+
+Оригиналы не удаляются. Повтор проверяет уже перенесённые объекты.
+Lease воркера — 45 секунд, heartbeat — 10 секунд; lease должен превышать два
+интервала heartbeat. Истечение lease завершает задачу ошибкой WORKER_LOST,
+автоматический повтор платного анализа не выполняется.
+
+Тесты БД требуют отдельного `TEST_DATABASE_URL`; рабочий DATABASE_URL не используется
+как запасной. Live LLM не включается обычным запуском тестов. CI проверяет backend
+(Ruff, mypy, pytest, миграции) и frontend (TypeScript, ESLint, тесты, сборка).

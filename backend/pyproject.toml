@@ -98,3 +98,7 @@ markers = [
     "integration: поднимает внешние зависимости (testcontainers, брокер)",
     "agent: сквозной цикл Natural language -> объяснение",
 ]
+
+[[tool.mypy.overrides]]
+module = ["boto3.*", "botocore.*"]
+ignore_missing_imports = true

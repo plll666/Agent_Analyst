@@ -1,6 +1,7 @@
 import hashlib
 import uuid
 from datetime import datetime
+from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy import update as sql_update
@@ -89,7 +90,7 @@ async def add_requirement_version(
     created_by: uuid.UUID | None = None,
     source_import_id: uuid.UUID | None = None,
     source_modified: bool = False,
-    fragments: list[dict] | None = None,
+    fragments: list[dict[str, Any]] | None = None,
     base_requirement_id: uuid.UUID | None = None,
     origin: str = "MANUAL",
     restored_from_id: uuid.UUID | None = None,

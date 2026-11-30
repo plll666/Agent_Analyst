@@ -2,7 +2,7 @@
 
 import hashlib
 from pathlib import Path
-from typing import Protocol
+from typing import BinaryIO, Protocol, cast
 from urllib.parse import urlparse
 
 import boto3
@@ -12,11 +12,11 @@ from botocore.exceptions import BotoCoreError, ClientError
 from app.config import Settings, get_settings
 
 
-class StorageUnavailable(Exception):
+class StorageUnavailableError(Exception):
     """Storage failed or object integrity could not be confirmed."""
 
 
-class ObjectMissing(Exception):
+class ObjectMissingError(Exception):
     """Storage confirmed that an object does not exist."""
 
 
@@ -33,7 +33,7 @@ class ObjectStore(Protocol):
 def verify(data: bytes, sha256: str, size: int) -> bytes:
     """Reject missing/truncated/corrupt content instead of returning empty text."""
     if len(data) != size or hashlib.sha256(data).hexdigest() != sha256:
-        raise StorageUnavailable("Object integrity check failed")
+        raise StorageUnavailableError("Object integrity check failed")
     return data
 
 
@@ -46,7 +46,7 @@ class LocalObjectStore:
     def put(self, key: str, data: bytes) -> str:
         target = (self.root / key).resolve()
         if not target.is_relative_to(self.root):
-            raise StorageUnavailable("Invalid storage key")
+            raise StorageUnavailableError("Invalid storage key")
         target.parent.mkdir(parents=True, exist_ok=True)
         try:
             with target.open("xb") as stream:
@@ -59,9 +59,9 @@ class LocalObjectStore:
         try:
             return verify(Path(uri).read_bytes(), sha256, size)
         except FileNotFoundError as error:
-            raise ObjectMissing from error
+            raise ObjectMissingError from error
         except OSError as error:
-            raise StorageUnavailable from error
+            raise StorageUnavailableError from error
 
 
 class S3ObjectStore:
@@ -96,23 +96,23 @@ class S3ObjectStore:
             try:
                 self.read(uri, digest, len(data))
                 return uri
-            except (StorageUnavailable, ObjectMissing):
-                raise StorageUnavailable("Object upload failed") from error
+            except (StorageUnavailableError, ObjectMissingError):
+                raise StorageUnavailableError("Object upload failed") from error
         try:
             head = self.client.head_object(Bucket=self.bucket, Key=key)
             if (
                 head["ContentLength"] != len(data)
                 or head.get("Metadata", {}).get("sha256") != digest
             ):
-                raise StorageUnavailable("Object metadata mismatch")
+                raise StorageUnavailableError("Object metadata mismatch")
         except (BotoCoreError, ClientError) as error:
-            raise StorageUnavailable("Object verification failed") from error
+            raise StorageUnavailableError("Object verification failed") from error
         return uri
 
     def read(self, uri: str, sha256: str, size: int) -> bytes:
         parsed = urlparse(uri)
         if parsed.scheme != "s3" or parsed.netloc != self.bucket:
-            raise StorageUnavailable("Unexpected storage location")
+            raise StorageUnavailableError("Unexpected storage location")
         try:
             response = self.client.get_object(Bucket=self.bucket, Key=parsed.path.lstrip("/"))
             body = response["Body"]
@@ -123,10 +123,10 @@ class S3ObjectStore:
             return verify(data, sha256, size)
         except ClientError as error:
             if error.response.get("Error", {}).get("Code") in {"NoSuchKey", "404", "NotFound"}:
-                raise ObjectMissing from error
-            raise StorageUnavailable("Object read failed") from error
+                raise ObjectMissingError from error
+            raise StorageUnavailableError("Object read failed") from error
         except BotoCoreError as error:
-            raise StorageUnavailable("Object read failed") from error
+            raise StorageUnavailableError("Object read failed") from error
 
 
 def object_store() -> ObjectStore:
@@ -135,7 +135,7 @@ def object_store() -> ObjectStore:
     if settings.storage_backend == "local":
         return LocalObjectStore(Path(settings.import_storage_dir))
     if settings.storage_backend != "s3":
-        raise StorageUnavailable("Unknown storage backend")
+        raise StorageUnavailableError("Unknown storage backend")
     return S3ObjectStore(settings)
 
 
@@ -146,48 +146,48 @@ def read_object(uri: str, sha256: str, size: int) -> bytes:
     return LocalObjectStore(Path(get_settings().import_storage_dir)).read(uri, sha256, size)
 
 
-def verified_file(uri: str, sha256: str, size: int):
+def verified_file(uri: str, sha256: str, size: int) -> BinaryIO:
     """Spool and verify a download with bounded RAM before serving any bytes."""
     import tempfile
 
-    target = tempfile.TemporaryFile()
+    target = tempfile.TemporaryFile()  # noqa: SIM115 - ownership transferred to response
     source = None
     try:
         if uri.startswith("s3://"):
             store = object_store()
             if not isinstance(store, S3ObjectStore):
-                raise StorageUnavailable("S3 reader unavailable")
+                raise StorageUnavailableError("S3 reader unavailable")
             parsed = urlparse(uri)
             if parsed.netloc != store.bucket:
-                raise StorageUnavailable("Unexpected storage location")
+                raise StorageUnavailableError("Unexpected storage location")
             source = store.client.get_object(Bucket=store.bucket, Key=parsed.path.lstrip("/"))[
                 "Body"
             ]
         else:
-            source = Path(uri).open("rb")
+            source = Path(uri).open("rb")  # noqa: SIM115 - closed in finally
         digest = hashlib.sha256()
         total = 0
         while block := source.read(min(65536, max(1, size - total + 1))):
             total += len(block)
             if total > size:
-                raise StorageUnavailable("Object size mismatch")
+                raise StorageUnavailableError("Object size mismatch")
             digest.update(block)
             target.write(block)
         if total != size or digest.hexdigest() != sha256:
-            raise StorageUnavailable("Object integrity check failed")
+            raise StorageUnavailableError("Object integrity check failed")
         target.seek(0)
-        return target
-    except (FileNotFoundError, ObjectMissing) as error:
+        return cast(BinaryIO, target)
+    except (FileNotFoundError, ObjectMissingError) as error:
         target.close()
-        raise ObjectMissing from error
+        raise ObjectMissingError from error
     except ClientError as error:
         target.close()
         if error.response.get("Error", {}).get("Code") in {"NoSuchKey", "404", "NotFound"}:
-            raise ObjectMissing from error
-        raise StorageUnavailable("Object read failed") from error
-    except (BotoCoreError, OSError, StorageUnavailable) as error:
+            raise ObjectMissingError from error
+        raise StorageUnavailableError("Object read failed") from error
+    except (BotoCoreError, OSError, StorageUnavailableError) as error:
         target.close()
-        raise StorageUnavailable("Object read failed") from error
+        raise StorageUnavailableError("Object read failed") from error
     finally:
         if source is not None:
             source.close()

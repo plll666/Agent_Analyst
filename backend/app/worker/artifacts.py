@@ -19,7 +19,7 @@ import hashlib
 import os
 import uuid
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 _KIND_SPEC = "tla_spec"
@@ -87,24 +87,40 @@ class LocalArtifactStore:
         verification_id: str,
         runs: Sequence[RunArtifacts],
         *,
-        project_id=None,
-        model_version_id=None,
-        build_index=None,
+        project_id: uuid.UUID | None = None,
+        model_version_id: uuid.UUID | None = None,
+        build_index: int | None = None,
     ) -> list[StoredArtifact]:
         """Сохранить всё, что относится к одному прогону.
 
         Args:
             verification_id: Идентификатор строки ``verifications``.
             runs: Файлы по каждому проверенному свойству.
+            project_id: Owning project.
+            model_version_id: Exact compiled model version.
+            build_index: Model build within this run.
 
         Returns:
             Метаданные сохранённых файлов, готовые к записи в ``artifacts``.
         """
-        target = self._root / verification_id
+        target = (
+            self._root / str(project_id) / verification_id
+            if project_id
+            else self._root / verification_id
+        )
         if build_index is not None:
             target = target / f"build-{build_index}"
         target.mkdir(parents=True, exist_ok=True)
-        return [stored for run in runs for stored in self._write(target, run.property_id, run)]
+        return [
+            replace(
+                stored,
+                model_version_id=model_version_id,
+                build_index=build_index,
+                property_id=run.property_id,
+            )
+            for run in runs
+            for stored in self._write(target, run.property_id, run)
+        ]
 
     def _write(self, directory: Path, property_id: str, run: RunArtifacts) -> list[StoredArtifact]:
         """Записать три файла одного свойства в каталог прогона.
@@ -146,15 +162,16 @@ class DurableArtifactStore(LocalArtifactStore):
         verification_id: str,
         runs: Sequence[RunArtifacts],
         *,
-        project_id=None,
-        model_version_id=None,
-        build_index=None,
+        project_id: uuid.UUID | None = None,
+        model_version_id: uuid.UUID | None = None,
+        build_index: int | None = None,
     ) -> list[StoredArtifact]:
         from app.services.storage import object_store
         from app.worker.leases import ownership
 
         store = object_store()
-        attempt_token = str(ownership.get()[1]) if ownership.get() else "legacy"
+        owner = ownership.get()
+        attempt_token = str(owner[1]) if owner else "legacy"
         stored = []
         for run in runs:
             for kind, content in (
@@ -166,7 +183,10 @@ class DurableArtifactStore(LocalArtifactStore):
                     uuid.UUID(verification_id),
                     f"{attempt_token}/{build_index}/{run.property_id}/{kind}",
                 )
-                key = f"projects/{project_id}/verifications/{verification_id}/attempts/{attempt_token}/builds/{build_index}/properties/{run.property_id}/{identifier}"
+                key = (
+                    f"projects/{project_id}/verifications/{verification_id}/attempts/{attempt_token}/"
+                    f"builds/{build_index}/properties/{run.property_id}/{identifier}"
+                )
                 data = content.encode("utf-8")
                 uri = store.put(key, data)
                 stored.append(

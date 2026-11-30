@@ -134,6 +134,7 @@ def analysis_input_key(
         requirement_id: Зафиксированная версия требования: новая версия —
             новый вход, даже при совпадающем тексте.
         requirement_text: Точный сохранённый текст требования.
+        snapshot: Previously captured configuration, read once by the submitting API.
         reasoning: Режим рассуждений запроса; ``None`` — умолчание провайдера.
 
     Returns:
