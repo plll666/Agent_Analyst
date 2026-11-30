@@ -1,5 +1,5 @@
 import uuid
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Response, status
 from pydantic import BaseModel, Field
@@ -46,7 +46,7 @@ class RequirementOut(BaseModel):
     restored_from_id: str | None = None
     origin: str = "UNKNOWN"
     text_sha256: str | None = None
-    created_by: dict | None = None
+    created_by: dict[str, Any] | None = None
     id: str
     project_id: str
     version: int
@@ -55,7 +55,7 @@ class RequirementOut(BaseModel):
     created_at: str
     source_import_id: str | None = None
     source_modified: bool = False
-    fragments: list[dict] = Field(default_factory=list)
+    fragments: list[dict[str, Any]] = Field(default_factory=list)
 
 
 async def _project_out(project: Project, session: AsyncSession, user: User) -> ProjectOut:

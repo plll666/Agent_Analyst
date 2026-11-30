@@ -17,14 +17,17 @@ import os
 import re
 import shutil
 import signal
+import sys
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
-from datetime import UTC
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import TypeVar
 
 from app.domain.behavioral_model import BehavioralModel, Property
 from app.domain.expressions import Scalar
+from app.domain.stages import Stage
 from app.domain.tla import MODULE_NAME, CompiledSpec, compile_model
 from app.domain.tlc_output import parse_statistics, parse_trace
 from app.domain.verification import (
@@ -35,6 +38,7 @@ from app.domain.verification import (
     VerificationStatus,
 )
 
+T = TypeVar("T")
 ENGINE_NAME = "TLC"
 _SANY = "tla2sany.SANY"
 _TLC = "tlc2.TLC"
@@ -133,7 +137,12 @@ class ModelChecker:
     def settings(self) -> EngineSettings:
         return self._settings
 
-    async def check(self, model: BehavioralModel, prop: Property, emit_stage=None) -> CheckOutcome:
+    async def check(
+        self,
+        model: BehavioralModel,
+        prop: Property,
+        emit_stage: Callable[[Stage], Awaitable[None]] | None = None,
+    ) -> CheckOutcome:
         """Скомпилировать модель и прогнать TLC по одному свойству.
 
         Args:
@@ -151,10 +160,10 @@ class ModelChecker:
             name: str,
             state: str,
             stage_id: str,
-            started,
+            started: datetime,
             reason: str | None = None,
-            statistics=None,
-        ):
+            statistics: Statistics | None = None,
+        ) -> None:
             if emit_stage is None:
                 return
             from datetime import datetime
@@ -184,7 +193,11 @@ class ModelChecker:
 
         last_stage = {}
 
-        async def step(name: str, operation, failure=None):
+        async def step(
+            name: str,
+            operation: Callable[[], Awaitable[T]],
+            failure: Callable[[T], str | None] | None = None,
+        ) -> T:
             stage_id = str(uuid.uuid4())
             started = datetime.now(UTC)
             last_stage[name] = (stage_id, started)
@@ -206,10 +219,10 @@ class ModelChecker:
             await record(name, "FAILED" if reason else "SUCCEEDED", stage_id, started, reason)
             return result
 
-        async def compile_spec():
+        async def compile_spec() -> CompiledSpec:
             return compile_model(model, prop)
 
-        async def validated():
+        async def validated() -> BehavioralModel:
             return model
 
         await step("validate", validated)
@@ -236,7 +249,7 @@ class ModelChecker:
                 ),
             )
 
-            async def parse():
+            async def parse() -> VerificationResult:
                 return self._classify(execution, model, prop, spec)
 
             result = await step(
@@ -563,7 +576,7 @@ async def _terminate(process: asyncio.subprocess.Process) -> None:
         process: Запущенный внешний процесс.
     """
     if process.returncode is None:
-        if _POSIX:
+        if sys.platform != "win32":
             with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
                 os.killpg(os.getpgid(process.pid), signal.SIGKILL)
         else:

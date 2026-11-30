@@ -4,12 +4,13 @@ import uuid
 
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.elements import ColumnElement
 
 from app.database.models import Project, ProjectAction, ProjectMember
 from app.errors import ApiError
 
 
-def accessible_projects(user_id: uuid.UUID):
+def accessible_projects(user_id: uuid.UUID) -> ColumnElement[bool]:
     """SQL predicate without joins that could duplicate projects."""
     return or_(
         Project.owner_id == user_id,

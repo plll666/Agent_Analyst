@@ -2,7 +2,8 @@
 
 import asyncio
 import uuid
-from typing import Annotated
+from collections.abc import AsyncIterator
+from typing import Annotated, Any, BinaryIO
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Response
@@ -15,7 +16,7 @@ from app.database.models import Artifact, User, Verification
 from app.db import get_session
 from app.errors import ApiError
 from app.services.access import require_project
-from app.services.storage import ObjectMissing, StorageUnavailable, verified_file
+from app.services.storage import ObjectMissingError, StorageUnavailableError, verified_file
 
 router = APIRouter(tags=["artifacts"])
 Session = Annotated[AsyncSession, Depends(get_session)]
@@ -25,7 +26,8 @@ PREVIEW_LIMIT = 256 * 1024
 
 async def owned_run(
     session: Session, project_id: uuid.UUID, verification_id: uuid.UUID, user: Actor
-):
+) -> None:
+    """Verify run belongs to an accessible project."""
     await require_project(session, project_id, user.id)
     run = await session.get(Verification, verification_id)
     if run is None or run.project_id != project_id:
@@ -39,6 +41,7 @@ async def owned_artifact(
     artifact_id: uuid.UUID,
     user: Actor,
 ) -> Artifact:
+    """Resolve exact artifact within its run."""
     await owned_run(session, project_id, verification_id, user)
     artifact = await session.get(Artifact, artifact_id)
     if (
@@ -50,21 +53,22 @@ async def owned_artifact(
     return artifact
 
 
-async def content(record: Artifact):
+async def content(record: Artifact) -> BinaryIO:
+    """Read verified file or return safe storage error."""
     try:
         return await asyncio.to_thread(
             verified_file, record.storage_uri, record.sha256, record.size_bytes
         )
-    except ObjectMissing as error:
+    except ObjectMissingError as error:
         raise ApiError(410, "ARTIFACT_UNAVAILABLE", "Файл артефакта утрачен") from error
-    except StorageUnavailable as error:
+    except StorageUnavailableError as error:
         raise ApiError(503, "STORAGE_UNAVAILABLE", "Хранилище временно недоступно") from error
 
 
 @router.get("/projects/{project_id}/verifications/{verification_id}/artifacts")
 async def list_artifacts(
     project_id: uuid.UUID, verification_id: uuid.UUID, session: Session, user: Actor
-) -> dict:
+) -> dict[str, Any]:
     """List historical metadata without requiring S3 availability."""
     await owned_run(session, project_id, verification_id, user)
     rows = await session.scalars(
@@ -102,7 +106,7 @@ async def preview(
     artifact_id: uuid.UUID,
     session: Session,
     user: Actor,
-) -> dict:
+) -> dict[str, Any]:
     """Return bounded UTF-8 preview with a complete-file integrity check."""
     record = await owned_artifact(session, project_id, verification_id, artifact_id, user)
     spool = await content(record)
@@ -142,19 +146,20 @@ async def download(
     record = await owned_artifact(session, project_id, verification_id, artifact_id, user)
     spool = await content(record)
 
-    async def chunks():
+    async def chunks() -> AsyncIterator[bytes]:
         try:
             while block := await asyncio.to_thread(spool.read, 65536):
                 yield block
         finally:
             spool.close()
 
+    filename = quote(record.filename or str(record.id))
     return StreamingResponse(
         chunks(),
         media_type=record.content_type,
         headers={
             "Cache-Control": "private, no-store",
             "X-Content-Type-Options": "nosniff",
-            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(record.filename or str(record.id))}",
+            "Content-Disposition": f"attachment; filename*=UTF-8''{filename}",
         },
     )

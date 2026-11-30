@@ -8,7 +8,7 @@ from botocore.response import StreamingBody
 from botocore.stub import Stubber
 
 from app.config import Settings
-from app.services.storage import LocalObjectStore, ObjectMissing, S3ObjectStore, StorageUnavailable
+from app.services.storage import LocalObjectStore, ObjectMissingError, S3ObjectStore, StorageUnavailableError
 
 
 def test_local_immutable_and_corrupt(tmp_path) -> None:
@@ -18,13 +18,13 @@ def test_local_immutable_and_corrupt(tmp_path) -> None:
     uri = store.put("safe/source", data)
     assert store.put("safe/source", data) == uri
     assert store.read(uri, digest, len(data)) == data
-    with pytest.raises(StorageUnavailable):
+    with pytest.raises(StorageUnavailableError):
         store.put("safe/source", b"Other")
-    with pytest.raises(StorageUnavailable):
+    with pytest.raises(StorageUnavailableError):
         store.put("../outside", b"No")
-    with pytest.raises(StorageUnavailable):
+    with pytest.raises(StorageUnavailableError):
         store.read(uri, "0" * 64, len(data))
-    with pytest.raises(ObjectMissing):
+    with pytest.raises(ObjectMissingError):
         store.read(str(tmp_path / "missing"), digest, 1)
 
 
@@ -42,9 +42,9 @@ def s3_store():
 @pytest.mark.parametrize(
     ("code", "status", "expected"),
     [
-        ("NoSuchKey", 404, ObjectMissing),
-        ("AccessDenied", 403, StorageUnavailable),
-        ("InternalError", 500, StorageUnavailable),
+        ("NoSuchKey", 404, ObjectMissingError),
+        ("AccessDenied", 403, StorageUnavailableError),
+        ("InternalError", 500, StorageUnavailableError),
     ],
 )
 def test_s3_read_errors(code, status, expected) -> None:

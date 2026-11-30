@@ -27,9 +27,12 @@ async def _new_project(client: httpx.AsyncClient, name: str = "Чек-лист")
 
 
 async def _new_requirement(client: httpx.AsyncClient, project_id: str) -> dict[str, Any]:
+    versions = (await client.get(f"/api/projects/{project_id}/requirements")).json()["items"]
+    base_id = versions[0]["id"] if versions else None
+    raw_text = "Проверка воспроизводима" + (f" {len(versions) + 1}" if versions else "")
     response = await client.post(
         f"/api/projects/{project_id}/requirements",
-        json={"raw_text": "Проверка воспроизводима"},
+        json={"raw_text": raw_text, "base_requirement_id": base_id},
     )
     assert response.status_code == 201, response.text
     created: dict[str, Any] = response.json()
@@ -261,7 +264,8 @@ async def test_requirement_versions_are_appended_and_ordered(
         f"/api/projects/{project['id']}/requirements", json={"raw_text": "первая"}
     )
     second = await registered.post(
-        f"/api/projects/{project['id']}/requirements", json={"raw_text": "вторая"}
+        f"/api/projects/{project['id']}/requirements",
+        json={"raw_text": "вторая", "base_requirement_id": first.json()["id"]},
     )
     assert first.status_code == second.status_code == 201
     assert first.json()["version"] == 1

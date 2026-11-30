@@ -31,7 +31,7 @@ async def test_versions_are_continuous(session: AsyncSession, owner_id: uuid.UUI
     project = await projects.create(session, owner_id=owner_id, name="Заявки")
 
     for text_value in ("первая", "вторая", "третья"):
-        await projects.add_requirement_version(session, project.id, raw_text=text_value)
+        await _save_next(session, project.id, raw_text=text_value)
 
     versions = list(reversed(await projects.list_requirements(session, project.id, owner_id)))
     assert [item.version for item in versions] == [1, 2, 3]
@@ -41,8 +41,8 @@ async def test_versions_are_immutable_and_returned_descending(
     session: AsyncSession, owner_id: uuid.UUID
 ) -> None:
     project = await projects.create(session, owner_id=owner_id, name="Заявки")
-    await projects.add_requirement_version(session, project.id, raw_text="первая")
-    await projects.add_requirement_version(session, project.id, raw_text="вторая")
+    await _save_next(session, project.id, raw_text="первая")
+    await _save_next(session, project.id, raw_text="вторая")
 
     listed = await projects.list_requirements(session, project.id, owner_id)
 
@@ -52,8 +52,8 @@ async def test_versions_are_immutable_and_returned_descending(
 
 async def test_only_latest_version_is_current(session: AsyncSession, owner_id: uuid.UUID) -> None:
     project = await projects.create(session, owner_id=owner_id, name="Заявки")
-    await projects.add_requirement_version(session, project.id, raw_text="первая")
-    latest = await projects.add_requirement_version(session, project.id, raw_text="вторая")
+    await _save_next(session, project.id, raw_text="первая")
+    latest = await _save_next(session, project.id, raw_text="вторая")
 
     listed = await projects.list_requirements(session, project.id, owner_id)
     current = [item for item in listed if item.is_current]
@@ -68,7 +68,7 @@ async def test_requirement_of_stranger_is_invisible(
     session: AsyncSession, owner_id: uuid.UUID, stranger_id: uuid.UUID
 ) -> None:
     project = await projects.create(session, owner_id=owner_id, name="Заявки")
-    added = await projects.add_requirement_version(session, project.id, raw_text="текст")
+    added = await _save_next(session, project.id, raw_text="текст")
     assert added is not None
 
     assert await projects.get_requirement_for_owner(session, added.id, stranger_id) is None
@@ -270,3 +270,10 @@ async def test_artifact_is_stored(session: AsyncSession, owner_id: uuid.UUID) ->
     assert artifact.kind == "tla"
     assert artifact.verification_id == pending.id
     assert artifact.size_bytes == 2048
+
+
+async def _save_next(session, project_id, *, raw_text):
+    current = await projects.current_requirement(session, project_id)
+    return await projects.add_requirement_version(
+        session, project_id, raw_text=raw_text, base_requirement_id=current.id if current else None
+    )

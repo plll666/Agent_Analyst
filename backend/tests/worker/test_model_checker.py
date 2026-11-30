@@ -6,7 +6,6 @@
 """
 
 import asyncio
-import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -249,7 +248,14 @@ def test_reports_model_invalid_for_a_broken_spec(tmp_path: Path) -> None:
 
 def _java_processes() -> list[str]:
     """Запущенные процессы TLC: после прогона их быть не должно."""
-    found = subprocess.run(
-        ["pgrep", "-af", "tlc2.TLC"], capture_output=True, text=True, check=False
-    )
-    return [line for line in found.stdout.splitlines() if "pgrep" not in line]
+    found = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            arguments = (entry / "cmdline").read_bytes().split(b"\0")
+        except (FileNotFoundError, PermissionError, ProcessLookupError):
+            continue
+        if b"tlc2.TLC" in arguments and Path(arguments[0].decode()).name == "java":
+            found.append(entry.name)
+    return found

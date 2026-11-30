@@ -30,8 +30,11 @@ async def _new_requirement(
     project_id: str,
     text: str = "Заявку можно исполнить после согласования",
 ) -> dict[str, Any]:
+    versions = (await client.get(f"/api/projects/{project_id}/requirements")).json()["items"]
+    base_id = versions[0]["id"] if versions else None
     response = await client.post(
-        f"/api/projects/{project_id}/requirements", json={"raw_text": text}
+        f"/api/projects/{project_id}/requirements",
+        json={"raw_text": text, "base_requirement_id": base_id},
     )
     assert response.status_code == 201, response.text
     created: dict[str, Any] = response.json()

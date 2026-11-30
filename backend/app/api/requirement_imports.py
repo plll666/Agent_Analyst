@@ -5,7 +5,7 @@ import hashlib
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, UploadFile
@@ -21,12 +21,17 @@ from app.domain.importing import FILE_TOO_LARGE, ImportFailure, detect_format, e
 from app.errors import NOT_FOUND, ApiError
 from app.services.access import require_project
 from app.services.pdf_import import extract_pdf_isolated
-from app.services.storage import ObjectMissing, StorageUnavailable, object_store, read_object
+from app.services.storage import (
+    ObjectMissingError,
+    StorageUnavailableError,
+    object_store,
+    read_object,
+)
 
 router = APIRouter(tags=["requirement-imports"])
 
 
-def _out(record: RequirementImport) -> dict:
+def _out(record: RequirementImport) -> dict[str, Any]:
     return {
         "id": str(record.id),
         "project_id": str(record.project_id),
@@ -58,7 +63,7 @@ async def capabilities(
     project_id: uuid.UUID,
     session: Annotated[AsyncSession, Depends(get_session)],
     user: Annotated[User, Depends(get_current_user)],
-) -> dict:
+) -> dict[str, Any]:
     """Вернуть фактические ограничения импорта для проекта."""
     await _owned_project(session, project_id, user)
     settings = get_settings()
@@ -81,7 +86,7 @@ async def upload_import(
     file: Annotated[UploadFile, File()],
     session: Annotated[AsyncSession, Depends(get_session)],
     user: Annotated[User, Depends(get_current_user)],
-) -> dict:
+) -> dict[str, Any]:
     """Извлечь текст файла и сохранить предпросмотр."""
     await require_project(session, project_id, user.id, "write", lock=True)
     settings = get_settings()
@@ -119,7 +124,7 @@ async def upload_import(
         uri = await asyncio.to_thread(
             lambda: object_store().put(f"projects/{project_id}/imports/{import_id}/source", data)
         )
-    except StorageUnavailable as error:
+    except StorageUnavailableError as error:
         raise ApiError(503, "STORAGE_UNAVAILABLE", "Хранилище временно недоступно") from error
     record = RequirementImport(
         id=import_id,
@@ -149,7 +154,7 @@ async def get_import(
     import_id: uuid.UUID,
     session: Annotated[AsyncSession, Depends(get_session)],
     user: Annotated[User, Depends(get_current_user)],
-) -> dict:
+) -> dict[str, Any]:
     """Получить сохранённый предпросмотр импорта."""
     await _owned_project(session, project_id, user)
     return _out(await _get(session, project_id, import_id))
@@ -169,9 +174,9 @@ async def get_file(
         data = await asyncio.to_thread(
             read_object, record.storage_uri, record.sha256, record.size_bytes
         )
-    except ObjectMissing as error:
+    except ObjectMissingError as error:
         raise ApiError(410, "SOURCE_FILE_UNAVAILABLE", "Исходный файл утрачен") from error
-    except StorageUnavailable as error:
+    except StorageUnavailableError as error:
         raise ApiError(503, "STORAGE_UNAVAILABLE", "Хранилище временно недоступно") from error
     return Response(
         data,

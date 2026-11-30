@@ -24,7 +24,7 @@ async def open_queue() -> None:
     redis_settings = RedisSettings.from_dsn(settings.redis_url)
     redis_settings.conn_timeout = 1
     redis_settings.conn_retries = 1
-    redis_settings.conn_retry_delay = 0.2
+    redis_settings.conn_retry_delay = 1
     try:
         _pool = await create_pool(redis_settings)
     except (RedisError, OSError, TimeoutError):

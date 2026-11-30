@@ -46,7 +46,7 @@ class Settings(BaseSettings):
     llm_max_input_chars: int = 200_000
 
     @model_validator(mode="after")
-    def validate_lease_intervals(self):
+    def validate_lease_intervals(self) -> "Settings":
         """Leave margin for heartbeat delay before expiring an attempt."""
         if (
             self.worker_heartbeat_seconds <= 0
