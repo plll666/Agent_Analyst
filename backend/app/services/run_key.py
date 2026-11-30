@@ -18,17 +18,19 @@ import os
 import uuid
 from typing import Any
 
+from pydantic import ValidationError
+
 from app.agent.graph import AGENT_LOGIC_VERSION, MAX_REBUILDS
 from app.agent.llm import LLMSettings
 from app.agent.prompts import EXPLANATION_PROMPT_VERSION, MODELING_PROMPT_VERSION
 from app.config import get_settings
 from app.domain.behavioral_model import MODEL_SCHEMA_VERSION
 from app.domain.input_key import (
-    KEY_ALGORITHM_VERSION,
     canonical_json,
     compute_input_key,
     text_digest,
 )
+from app.domain.run_snapshot import RunSnapshot
 from app.worker.model_checker import EngineSettings
 
 # Версии алгоритмов ядра: их меняют вместе с ``app.domain.tla`` и
@@ -46,46 +48,60 @@ def analysis_config_snapshot(reasoning: bool | None) -> dict[str, Any]:
     """Параметры генерации и проверки, сохранённые вместе с прогоном."""
     llm = LLMSettings.from_env()
     engine = EngineSettings.from_env()
-    return {
-        "schema_version": 2,
-        "kind": "analysis",
-        "agent": {
-            "max_rebuilds": MAX_REBUILDS,
-            "build_attempts": llm.max_attempts,
-            "explanation_attempts": llm.max_attempts,
-        },
-        "prompts": {
-            "modeling": MODELING_PROMPT_VERSION,
-            "explanation": EXPLANATION_PROMPT_VERSION,
-        },
-        "agent_logic": AGENT_LOGIC_VERSION,
-        "model_schema": MODEL_SCHEMA_VERSION,
-        "llm_max_input_chars": get_settings().llm_max_input_chars,
-        "llm": {
-            "model": llm.model,
-            "config_id": llm_config_id(llm),
-            "provider_ref": provider_ref(llm),
-            "timeout_seconds": llm.timeout_seconds,
-            "transport_retries": llm.transport_retries,
-            "transport_backoff_seconds": llm.transport_backoff_seconds,
-            "reasoning_supported": llm.reasoning_supported,
-            "configured_reasoning_effort": llm.reasoning_effort,
-            "reasoning": reasoning,
-            "reasoning_effort": llm.reasoning_effort
-            if reasoning
-            else "none"
-            if reasoning is False
-            else None,
-            "structured_mode": llm.structured_mode,
-            **GENERATION_SETTINGS,
-        },
-        "engine": _engine_part(engine),
-    }
+    return RunSnapshot.model_validate(
+        {
+            "schema_version": 2,
+            "analysis_budget_seconds": get_settings().analysis_deadline_seconds,
+            "kind": "analysis",
+            "agent": {
+                "max_rebuilds": MAX_REBUILDS,
+                "build_attempts": llm.max_attempts,
+                "explanation_attempts": llm.max_attempts,
+            },
+            "prompts": {
+                "modeling": MODELING_PROMPT_VERSION,
+                "explanation": EXPLANATION_PROMPT_VERSION,
+            },
+            "agent_logic": AGENT_LOGIC_VERSION,
+            "model_schema": MODEL_SCHEMA_VERSION,
+            "llm_max_input_chars": get_settings().llm_max_input_chars,
+            "llm": {
+                "model": llm.model,
+                "config_id": llm_config_id(llm),
+                "provider_ref": provider_ref(llm),
+                "timeout_seconds": llm.timeout_seconds,
+                "transport_retries": llm.transport_retries,
+                "transport_backoff_seconds": llm.transport_backoff_seconds,
+                "reasoning_supported": llm.reasoning_supported,
+                "configured_reasoning_effort": llm.reasoning_effort,
+                "max_output_tokens": llm.max_output_tokens,
+                "token_limit_parameter": llm.token_limit_parameter,
+                "reasoning": reasoning,
+                "send_reasoning": reasoning,
+                "reasoning_effort": llm.reasoning_effort
+                if reasoning
+                else "none"
+                if reasoning is False
+                else None,
+                "structured_mode": llm.structured_mode,
+                **GENERATION_SETTINGS,
+            },
+            "engine": _engine_part(engine),
+        }
+    ).model_dump(mode="json", exclude_unset=True)
 
 
 def model_check_config_snapshot() -> dict[str, Any]:
     """Настройки детерминированного ядра отдельной проверки модели."""
-    return {"model_schema": MODEL_SCHEMA_VERSION, "engine": _engine_part(EngineSettings.from_env())}
+    return RunSnapshot.model_validate(
+        {
+            "schema_version": 2,
+            "kind": "model_check",
+            "model_schema": MODEL_SCHEMA_VERSION,
+            "analysis_budget_seconds": get_settings().analysis_deadline_seconds,
+            "engine": _engine_part(EngineSettings.from_env()),
+        }
+    ).model_dump(mode="json", exclude_unset=True)
 
 
 def llm_config_id(settings: LLMSettings) -> str:
@@ -107,6 +123,8 @@ def llm_config_id(settings: LLMSettings) -> str:
                 "base_url": settings.base_url,
                 "model": settings.model,
                 "structured_mode": settings.structured_mode,
+                "max_output_tokens": settings.max_output_tokens,
+                "token_limit_parameter": settings.token_limit_parameter,
                 "reasoning_effort": settings.reasoning_effort,
                 "reasoning_supported": settings.reasoning_supported,
                 "timeout_seconds": settings.timeout_seconds,
@@ -159,7 +177,9 @@ def analysis_input_key(
     )
 
 
-def model_check_input_key(*, project_id: uuid.UUID, model_version_id: uuid.UUID) -> str:
+def model_check_input_key(
+    *, project_id: uuid.UUID, model_version_id: uuid.UUID, snapshot: dict[str, Any] | None = None
+) -> str:
     """Ключ входа прогона, проверяющего уже построенную модель.
 
     Отдельная ветка API (``POST /verifications``) не переиспользует результаты
@@ -169,19 +189,19 @@ def model_check_input_key(*, project_id: uuid.UUID, model_version_id: uuid.UUID)
     Args:
         project_id: Проект.
         model_version_id: Версия модели, которую проверяют.
+        snapshot: Configuration captured once by the submitting API.
 
     Returns:
         Строка ``sha256:<hex>``.
     """
-    engine = EngineSettings.from_env()
+    config = snapshot if snapshot is not None else model_check_config_snapshot()
     return compute_input_key(
         {
-            "algorithm": KEY_ALGORITHM_VERSION,
+            "algorithm": "input-key-2",
             "kind": "model_check",
             "project_id": str(project_id),
             "model_version_id": str(model_version_id),
-            "model_schema": MODEL_SCHEMA_VERSION,
-            "engine": _engine_part(engine),
+            "configuration": config,
         }
     )
 
@@ -189,6 +209,7 @@ def model_check_input_key(*, project_id: uuid.UUID, model_version_id: uuid.UUID)
 def _engine_part(engine: EngineSettings) -> dict[str, Any]:
     """Версии и лимиты проверки — общая часть обоих ключей."""
     return {
+        "binary_sha256": engine.binary_sha256,
         "compiler": TLA_COMPILER_VERSION,
         "parser": TLC_PARSER_VERSION,
         "version": engine.version,
@@ -216,6 +237,10 @@ def provider_ref(settings: LLMSettings) -> str:
 
 def executable_snapshot(snapshot: dict[str, Any]) -> bool:
     """Check code/provider identity while preserving saved execution parameters."""
+    try:
+        RunSnapshot.model_validate(snapshot)
+    except ValidationError:
+        return False
     current = analysis_config_snapshot(snapshot.get("llm", {}).get("reasoning"))
     return (
         snapshot.get("schema_version") == 2
@@ -226,7 +251,7 @@ def executable_snapshot(snapshot: dict[str, Any]) -> bool:
         and snapshot.get("llm", {}).get("provider_ref") == current["llm"]["provider_ref"]
         and all(
             snapshot.get("engine", {}).get(key) == current["engine"][key]
-            for key in ("compiler", "parser", "version")
+            for key in ("compiler", "parser", "version", "binary_sha256")
         )
     )
 

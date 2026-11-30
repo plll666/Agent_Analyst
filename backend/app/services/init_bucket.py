@@ -1,5 +1,7 @@
 """Explicit local Compose bucket initialization; runtime does not create buckets."""
 
+from urllib.parse import urlparse
+
 from botocore.exceptions import ClientError
 
 from app.config import get_settings
@@ -8,7 +10,11 @@ from app.services.storage import S3ObjectStore
 
 def main() -> None:
     """Create local private bucket idempotently and remove public policy."""
-    store = S3ObjectStore(get_settings())
+    settings = get_settings()
+    if urlparse(settings.s3_endpoint_url or "").hostname not in {"minio", "localhost", "127.0.0.1"}:
+        # External buckets and policies belong to the operator, not Compose initialization.
+        return
+    store = S3ObjectStore(settings)
     try:
         store.client.head_bucket(Bucket=store.bucket)
     except ClientError as error:

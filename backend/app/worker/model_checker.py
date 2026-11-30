@@ -43,6 +43,7 @@ ENGINE_NAME = "TLC"
 _SANY = "tla2sany.SANY"
 _TLC = "tlc2.TLC"
 _DEFAULT_JAR = "/opt/tla/tla2tools.jar"
+_DEFAULT_JAR_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 
 _VERSION_LINE = re.compile(r"^TLC2? Version (?P<version>\S+)")
 _INVARIANT_VIOLATION = re.compile(r"^Error: Invariant (?P<property>\w+) is violated", re.MULTILINE)
@@ -68,6 +69,7 @@ class EngineSettings:
     # Идентификатор версии TLC: входит в ключ входа прогона. Фактическая
     # версия читается из вывода при запуске, а для ключа нужна конфигурационная.
     version: str = "tla2tools"
+    binary_sha256: str = _DEFAULT_JAR_SHA256
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> EngineSettings:
@@ -91,6 +93,7 @@ class EngineSettings:
             workers=source.get("TLC_WORKERS", "auto"),
             work_dir=Path(source.get("TLA_WORK_DIR", tempfile.gettempdir())),
             version=source.get("TLC_VERSION", "tla2tools").strip() or "tla2tools",
+            binary_sha256=source.get("TLC_BINARY_SHA256", _DEFAULT_JAR_SHA256),
         )
 
 

@@ -30,6 +30,9 @@ class Settings(BaseSettings):
     pdf_max_pages: int = 200
     pdf_timeout_seconds: int = 30
     import_storage_dir: str = "data/requirement-imports"
+    project_max_active_runs: int = 3
+    analysis_deadline_seconds: int = 900
+    llm_max_concurrency: int = 4
     worker_lease_seconds: int = 45
     worker_heartbeat_seconds: int = 10
     storage_backend: str = "s3"
@@ -48,6 +51,15 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def validate_lease_intervals(self) -> "Settings":
         """Leave margin for heartbeat delay before expiring an attempt."""
+        if (
+            min(
+                self.project_max_active_runs,
+                self.analysis_deadline_seconds,
+                self.llm_max_concurrency,
+            )
+            <= 0
+        ):
+            raise ValueError("Analysis limits must be positive")
         if (
             self.worker_heartbeat_seconds <= 0
             or self.worker_lease_seconds <= 2 * self.worker_heartbeat_seconds

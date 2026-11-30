@@ -77,6 +77,8 @@ class LLMSettings:
     transport_backoff_seconds: float = 0.5
     reasoning_effort: str = "high"
     reasoning_supported: str = "auto"
+    max_output_tokens: int | None = None
+    token_limit_parameter: str | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> LLMSettings:
@@ -102,6 +104,10 @@ class LLMSettings:
             ),
             reasoning_effort=source.get("LLM_REASONING_EFFORT", "high").strip() or "high",
             reasoning_supported=source.get("LLM_REASONING_SUPPORTED", "auto").strip().lower(),
+            max_output_tokens=int(source["LLM_MAX_OUTPUT_TOKENS"])
+            if source.get("LLM_MAX_OUTPUT_TOKENS")
+            else None,
+            token_limit_parameter=source.get("LLM_TOKEN_LIMIT_PARAMETER") or None,
         )
 
     @property
@@ -169,6 +175,13 @@ class OpenAILLMClient:
                 f"LLM_STRUCTURED_MODE={settings.structured_mode!r}: допустимы "
                 + ", ".join(sorted(_STRUCTURED_MODES))
             )
+        if settings.max_output_tokens is not None and (
+            settings.max_output_tokens <= 0
+            or settings.token_limit_parameter not in {"max_tokens", "max_completion_tokens"}
+        ):
+            raise LLMConfigurationError(
+                "Token limit requires a positive value and an explicitly supported parameter"
+            )
         self._settings = settings
         # Повторы разделены: временные отказы провайдера (сеть, таймаут, 429,
         # 5xx) повторяет сам клиент с паузой (``transport_retries``), Instructor
@@ -222,6 +235,11 @@ class OpenAILLMClient:
         started = time.monotonic()
         extra_body = _reasoning_body(self._settings, reasoning)
         transport_attempt = 0
+        token_parameters: dict[str, Any] = {}
+        if self._settings.max_output_tokens is not None and self._settings.token_limit_parameter:
+            token_parameters[self._settings.token_limit_parameter] = (
+                self._settings.max_output_tokens
+            )
         while True:
             try:
                 parsed, completion = await self._client.chat.completions.create_with_completion(
@@ -237,6 +255,7 @@ class OpenAILLMClient:
                     context=dict(context) if context else None,
                     temperature=0,
                     extra_body=extra_body,
+                    **token_parameters,
                 )
             except InstructorRetryException as error:
                 refusal = _provider_error(error)
@@ -341,6 +360,12 @@ def _reasoning_body(settings: LLMSettings, reasoning: bool | None) -> dict[str, 
     """
     if reasoning is None:
         return None
+    if settings.reasoning_supported in {"false", "0", "off", "no"}:
+        if reasoning:
+            raise LLMConfigurationError("Reasoning is unsupported for this provider profile")
+        return None
+    if settings.reasoning_supported == "always_on" and reasoning is False:
+        raise LLMConfigurationError("Reasoning cannot be disabled for this provider profile")
     return {"reasoning_effort": settings.reasoning_effort if reasoning else "none"}
 
 

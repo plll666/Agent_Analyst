@@ -264,7 +264,7 @@ async def test_reasoning_is_rejected_when_model_cannot_do_it(
     )
 
     assert response.status_code == 422, response.text
-    assert "рассуждения" in response.json()["detail"]["message"]
+    assert response.json()["detail"]["code"] == "REASONING_UNSUPPORTED"
 
 
 async def test_capabilities_endpoint_reports_reasoning(
@@ -279,3 +279,39 @@ async def test_capabilities_endpoint_reports_reasoning(
     body = response.json()
     assert body["model"] == "test-model"
     assert body["reasoning"]["available"] is True
+
+
+@pytest.mark.parametrize(
+    ("available", "always_on", "requested", "status", "mode", "parameters"),
+    [
+        (True, False, None, 201, "ON", {"reasoning_effort": "high"}),
+        (False, False, None, 201, "OFF", {}),
+        (None, False, None, 201, "PROVIDER_DEFAULT", {}),
+        (True, True, False, 422, None, None),
+        (False, False, False, 201, "OFF", {}),
+        (None, False, True, 201, "ON", {"reasoning_effort": "high"}),
+        (None, False, False, 201, "OFF", {"reasoning_effort": "none"}),
+        (True, True, None, 201, "ON", {"reasoning_effort": "high"}),
+    ],
+)
+async def test_reasoning_policy_and_unknown_confirmation(
+    registered, monkeypatch, available, always_on, requested, status, mode, parameters
+) -> None:
+    project_id, _ = await _project_with_requirement(registered)
+
+    async def capability(_settings):
+        return ReasoningCapability(available, always_on=always_on)
+
+    monkeypatch.setattr(analysis, "detect_reasoning", capability)
+    response = await registered.post(
+        f"/api/projects/{project_id}/analyses", json={"reasoning": requested}
+    )
+    assert response.status_code == status, response.text
+    if status == 422:
+        assert response.json()["detail"]["code"] == "REASONING_UNSUPPORTED"
+    else:
+        info = response.json()["reasoning_info"]
+        assert info["requested"] == requested
+        assert info["effective_mode"] == mode
+        assert info["provider_parameters"] == parameters
+        assert info["confirmation"] == "UNKNOWN"

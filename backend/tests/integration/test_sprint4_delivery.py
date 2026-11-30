@@ -8,6 +8,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import analysis
+from app.agent.capabilities import ReasoningCapability
 from app.database.models import HttpOperation, RunDelivery, Verification
 
 pytestmark = pytest.mark.integration
@@ -19,7 +20,7 @@ async def test_redis_failure_and_http_replay(
     monkeypatch.setattr(analysis, "_assert_llm_configured", lambda: None)
 
     async def supported(_reasoning):
-        return None
+        return ReasoningCapability(None)
 
     attempts = []
 
