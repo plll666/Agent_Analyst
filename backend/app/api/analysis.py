@@ -104,6 +104,7 @@ def _verification_out(record: VerificationRecord) -> dict[str, Any]:
             "created_at": record.created_at.isoformat(),
             "execution_status": record.execution_status,
             "input_key": record.input_key,
+            "reason_code": record.reason_code,
             "run_config": record.run_config,
             "started_at": record.started_at.isoformat() if record.started_at else None,
             "finished_at": record.finished_at.isoformat() if record.finished_at else None,

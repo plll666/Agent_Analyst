@@ -24,7 +24,7 @@ async def test_txt_import_confirmation_and_error(registered: httpx.AsyncClient) 
     base = f"/api/projects/{project_id}"
     capabilities = await registered.get(f"{base}/requirement-imports/capabilities")
     assert capabilities.status_code == 200
-    assert capabilities.json()["formats"] == ["txt", "docx"]
+    assert capabilities.json()["formats"] == ["txt", "docx", "pdf"]
 
     uploaded = await registered.post(
         f"{base}/requirement-imports",

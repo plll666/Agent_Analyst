@@ -6,10 +6,14 @@ x-backend-env: &backend-env
   SECRET_KEY: ${SECRET_KEY:-dev-secret-key-change-me-32-bytes}
   ACCESS_TOKEN_TTL_MINUTES: ${ACCESS_TOKEN_TTL_MINUTES:-60}
   COOKIE_SECURE: ${COOKIE_SECURE:-false}
-  MINIO_ENDPOINT: ${MINIO_ENDPOINT:-http://minio:9000}
-  MINIO_BUCKET: ${MINIO_BUCKET:-agent-analyst-artifacts}
-  MINIO_ROOT_USER: ${MINIO_ROOT_USER:-agent_analyst}
-  MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-agent_analyst}
+  STORAGE_BACKEND: s3
+  S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-http://minio:9000}
+  S3_BUCKET: ${S3_BUCKET:-agent-analyst-artifacts}
+  S3_REGION: ${S3_REGION:-us-east-1}
+  S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-agent_analyst}
+  S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-agent_analyst}
+  S3_SESSION_TOKEN: ${S3_SESSION_TOKEN:-}
+  S3_ADDRESSING_STYLE: ${S3_ADDRESSING_STYLE:-path}
   LLM_BASE_URL: ${LLM_BASE_URL:-}
   LLM_API_KEY: ${LLM_API_KEY:-}
   LLM_MODEL: ${LLM_MODEL:-}
@@ -62,8 +66,8 @@ services:
       retries: 12
 
   minio:
-    image: minio/minio:latest
-    profiles: ["storage"]
+    build: ./infrastructure/minio
+    image: agent-analyst-minio:2025-10-15
     restart: unless-stopped
     command: ["server", "/data", "--console-address", ":9001"]
     environment:
@@ -75,27 +79,20 @@ services:
     volumes:
       - miniodata:/data
     healthcheck:
-      test: ["CMD", "mc", "ready", "local"]
+      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:9000/minio/health/live"]
       interval: 5s
       timeout: 5s
       retries: 12
 
   minio-init:
-    image: minio/mc:latest
-    profiles: ["storage"]
+    build:
+      context: ./backend
+      target: backend
     depends_on:
       minio:
         condition: service_healthy
-    environment:
-      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-agent_analyst}
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-agent_analyst}
-      MINIO_BUCKET: ${MINIO_BUCKET:-agent-analyst-artifacts}
-    entrypoint: ["/bin/sh", "-c"]
-    command:
-      - |
-        mc alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD"
-        mc mb --ignore-existing "local/$$MINIO_BUCKET"
-        echo "[minio-init] бакет $$MINIO_BUCKET готов"
+    environment: *backend-env
+    entrypoint: ["python", "-m", "app.services.init_bucket"]
 
   backend:
     build:
@@ -110,6 +107,8 @@ services:
     ports:
       - "${API_PORT:-8000}:8000"
     depends_on:
+      minio-init:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       redis:
@@ -134,6 +133,8 @@ services:
     volumes:
       - "${HOST_CA_BUNDLE:-/etc/ssl/certs/ca-certificates.crt}:/opt/host-ca.crt:ro"
     depends_on:
+      minio-init:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       redis:

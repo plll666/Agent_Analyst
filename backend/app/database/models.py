@@ -34,7 +34,7 @@ NAMING_CONVENTION = {
 
 VERIFICATION_STATUSES = tuple(str(status) for status in VerificationStatus)
 EXECUTION_STATUSES = tuple(str(state) for state in ExecutionStatus)
-IMPORT_FORMATS = ("txt", "docx")
+IMPORT_FORMATS = ("txt", "docx", "pdf")
 
 
 class Base(DeclarativeBase):
@@ -106,6 +106,8 @@ class RequirementImport(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
     project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id"))
+    page_count: Mapped[int | None] = mapped_column(Integer)
+    extraction_version: Mapped[str | None] = mapped_column(String(100))
     filename: Mapped[str] = mapped_column(String(255))
     format: Mapped[str] = mapped_column(String(8))
     size_bytes: Mapped[int] = mapped_column(BigInteger)
@@ -121,7 +123,7 @@ class RequirementImport(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     __table_args__ = (
-        CheckConstraint("format IN ('txt', 'docx')", name="ck_requirement_imports_format"),
+        CheckConstraint("format IN ('txt', 'docx', 'pdf')", name="ck_requirement_imports_format"),
         Index("ix_requirement_imports_project_created", "project_id", text("created_at DESC")),
     )
 
@@ -201,6 +203,7 @@ class Verification(Base):
     statistics: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     related_requirements: Mapped[list[dict[str, Any]] | None] = mapped_column(JSONB)
     duration_ms: Mapped[int | None] = mapped_column(Integer)
+    reason_code: Mapped[str | None] = mapped_column(String(64))
     error_detail: Mapped[str | None] = mapped_column(Text)
     business_summary: Mapped[str] = mapped_column(Text)
     hypothesis: Mapped[str | None] = mapped_column(Text)
@@ -284,6 +287,12 @@ class Artifact(Base):
     project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id"))
     model_version_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("model_versions.id"))
     verification_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("verifications.id"))
+    build_index: Mapped[int | None] = mapped_column(Integer)
+    property_id: Mapped[str | None] = mapped_column(String(64))
+    filename: Mapped[str | None] = mapped_column(String(255))
+    content_type: Mapped[str] = mapped_column(
+        String(100), server_default=text("'text/plain; charset=utf-8'")
+    )
     kind: Mapped[str] = mapped_column(String(32))
     storage_uri: Mapped[str] = mapped_column(Text)
     sha256: Mapped[str] = mapped_column(CHAR(64))

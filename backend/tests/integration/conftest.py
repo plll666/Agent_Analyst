@@ -22,6 +22,16 @@ def _email(name: str) -> str:
     return f"{name}-{uuid.uuid4().hex}@example.com"
 
 
+@pytest.fixture(autouse=True)
+def isolated_storage(monkeypatch, tmp_path):
+    """Use explicit isolated local storage for HTTP unit integration tests."""
+    monkeypatch.setenv("STORAGE_BACKEND", "local")
+    monkeypatch.setenv("IMPORT_STORAGE_DIR", str(tmp_path))
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
+
+
 def _database_url() -> str:
     """URL базы: ``TEST_DATABASE_URL``, иначе общий ``DATABASE_URL``."""
     return os.environ.get("TEST_DATABASE_URL") or get_settings().database_url
