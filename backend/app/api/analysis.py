@@ -103,6 +103,25 @@ def _verification_out(record: VerificationRecord) -> dict[str, Any]:
             "model_version_id": (str(record.model_version_id) if record.model_version_id else None),
             "requirement_id": (str(record.requirement_id) if record.requirement_id else None),
             "reasoning": record.reasoning,
+            "created_by": {"id": str(record.created_by), "display_name": None}
+            if record.created_by
+            else None,
+            "cancel_requested_by": {"id": str(record.cancel_requested_by), "display_name": None}
+            if record.cancel_requested_by
+            else None,
+            "parent_verification_id": str(record.parent_verification_id)
+            if record.parent_verification_id
+            else None,
+            "freshness": {
+                "requirement": "UNKNOWN",
+                "configuration": "UNKNOWN",
+                "current_requirement_id": None,
+            },
+            "report_capabilities": {
+                "property_results": False,
+                "coverage_audit": False,
+                "llm_metrics": False,
+            },
             "created_at": record.created_at.isoformat(),
             "execution_status": record.execution_status,
             "input_key": record.input_key,
@@ -160,7 +179,7 @@ async def list_verifications(
     listed = await runs.list_verifications(session, project_id, user.id)
     items = []
     for record in listed:
-        item = _verification_out(record)
+        item = await _verification_resource(record, session)
         item["active_stages"] = await _active_stages(session, record)
         items.append(item)
     return {"items": items}
@@ -185,7 +204,7 @@ async def get_verification(
 ) -> dict[str, Any]:
     """Получить полный ресурс прогона владельца проекта."""
     record = await _owned_run(session, project_id, verification_id, user)
-    item = _verification_out(record)
+    item = await _verification_resource(record, session)
     item["active_stages"] = await _active_stages(session, record)
     return item
 
@@ -322,6 +341,7 @@ async def cancel_analysis(
         raise ApiError(409, RUN_ALREADY_FINISHED, "Прогон уже завершён")
     if record.execution_status == "CANCELLED":
         return _verification_out(record)
+    record.cancel_requested_by = user.id
     if record.execution_status == "QUEUED":
         record.execution_status = "CANCELLED"
         record.status = "CANCELLED"
@@ -383,6 +403,7 @@ async def start_verification(
     pending = await runs.create_pending_verification(
         session,
         project_id=project_id,
+        created_by=user.id,
         model_version_id=latest.id,
         engine=ENGINE_WHEN_RUN,
         input_key=model_check_input_key(project_id=project_id, model_version_id=latest.id),
@@ -507,6 +528,7 @@ async def start_analysis(
     pending = await runs.create_pending_verification(
         session,
         project_id=project_id,
+        created_by=user.id,
         model_version_id=None,
         engine=ENGINE_WHEN_RUN,
         # Требование фиксируется при запуске: воркер обязан проверить именно
@@ -592,6 +614,8 @@ async def answer_analysis(
     pending = await runs.create_pending_verification(
         session,
         project_id=project_id,
+        parent_verification_id=record.id,
+        created_by=user.id,
         model_version_id=None,
         engine=ENGINE_WHEN_RUN,
         # Прогон ссылается на уточнённый текст, а не на предыдущий.
@@ -726,3 +750,34 @@ async def _deliver_after_commit(enqueue, verification_id: str, **kwargs) -> None
         logging.getLogger(__name__).warning(
             "Delivery deferred for verification %s", verification_id
         )
+
+
+async def _verification_resource(
+    record: VerificationRecord, session: AsyncSession
+) -> dict[str, Any]:
+    """Compute text freshness independently of configuration compatibility."""
+    payload = _verification_out(record)
+    current = await projects_repo.current_requirement(session, record.project_id)
+    config = record.run_config
+    configuration = "UNKNOWN"
+    if config and config.get("schema_version") == 2:
+        saved = {key: value for key, value in config.items() if key != "input"}
+        configuration = (
+            "MATCH" if saved == analysis_config_snapshot(record.reasoning) else "DIFFERENT"
+        )
+    payload["freshness"] = {
+        "requirement": "UNKNOWN"
+        if not current or not record.requirement_id
+        else "CURRENT"
+        if current.id == record.requirement_id
+        else "PREVIOUS",
+        "configuration": configuration,
+        "current_requirement_id": str(current.id) if current else None,
+    }
+    for field in ("created_by", "cancel_requested_by"):
+        identifier = getattr(record, field)
+        author = await session.get(User, identifier) if identifier else None
+        payload[field] = (
+            {"id": str(author.id), "display_name": author.display_name} if author else None
+        )
+    return payload
