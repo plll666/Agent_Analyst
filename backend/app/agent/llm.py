@@ -34,7 +34,7 @@ from instructor.core.client import AsyncInstructor
 from instructor.core.exceptions import InstructorRetryException
 from pydantic import BaseModel
 
-from app.agent import tls  # noqa: F401 - подключает хранилище ОС до исходящих вызовов
+from app.agent import tls
 
 logger = logging.getLogger(__name__)
 
@@ -179,7 +179,9 @@ class OpenAILLMClient:
             api_key=settings.api_key,
             timeout=settings.timeout_seconds,
             max_retries=0,
-            http_client=http_client,
+            http_client=http_client
+            if http_client is not None
+            else openai.DefaultAsyncHttpxClient(verify=tls.client_context()),
         )
         self._client: AsyncInstructor = from_openai(self._api, mode=mode)
 
