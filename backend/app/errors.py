@@ -41,13 +41,19 @@ class ApiError(Exception):
     """Ошибка с кодом из контракта и телом ``{"detail": {"code", "message"}}``."""
 
     def __init__(
-        self, status_code: int, code: str, message: str, context: dict[str, Any] | None = None
+        self,
+        status_code: int,
+        code: str,
+        message: str,
+        context: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.code = code
         self.message = message
         self.context = context
+        self.headers = headers
 
     def payload(self) -> dict[str, Any]:
         detail: dict[str, Any] = {"code": self.code, "message": self.message}
@@ -65,7 +71,7 @@ def _envelope(status_code: int, code: str, message: str) -> JSONResponse:
 def install_exception_handlers(app: FastAPI) -> None:
     """Свести все ошибки к одному формату ответа."""
     app.add_exception_handler(
-        ApiError, lambda _r, exc: JSONResponse(exc.payload(), exc.status_code)
+        ApiError, lambda _r, exc: JSONResponse(exc.payload(), exc.status_code, headers=exc.headers)
     )
 
     @app.exception_handler(RequestValidationError)

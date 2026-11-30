@@ -208,6 +208,7 @@ class Verification(Base):
     duration_ms: Mapped[int | None] = mapped_column(Integer)
     attempt: Mapped[int] = mapped_column(Integer, server_default=text("0"))
     lease_token: Mapped[uuid.UUID | None] = mapped_column()
+    deadline_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     reason_code: Mapped[str | None] = mapped_column(String(64))
     error_detail: Mapped[str | None] = mapped_column(Text)
@@ -215,6 +216,7 @@ class Verification(Base):
     hypothesis: Mapped[str | None] = mapped_column(Text)
     question: Mapped[str | None] = mapped_column(Text)
     root_cause: Mapped[str | None] = mapped_column(String(32))
+    reasoning_info: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     reasoning: Mapped[bool | None] = mapped_column(Boolean)
     model_auto_edited: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
     # Состояние выполнения отдельно от логического результата: пока задача
@@ -330,3 +332,10 @@ class HttpOperation(Base):
     response: Mapped[dict[str, Any]] = mapped_column(JSONB)
     status_code: Mapped[int] = mapped_column(Integer)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class LLMSlot(Base):
+    __tablename__ = "llm_slots"
+    slot: Mapped[int] = mapped_column(Integer, primary_key=True)
+    token: Mapped[uuid.UUID | None] = mapped_column()
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

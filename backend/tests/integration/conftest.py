@@ -26,6 +26,7 @@ def _email(name: str) -> str:
 def isolated_storage(monkeypatch, tmp_path):
     """Use explicit isolated local storage for HTTP unit integration tests."""
     monkeypatch.setenv("STORAGE_BACKEND", "local")
+    monkeypatch.setenv("LLM_REASONING_SUPPORTED", "true")
     monkeypatch.setenv("IMPORT_STORAGE_DIR", str(tmp_path))
     get_settings.cache_clear()
     yield
@@ -148,7 +149,16 @@ async def client(
     # через Depends, поэтому app.dependency_overrides его не увидит.
     monkeypatch.setattr(analysis, "enqueue_check", record)
     monkeypatch.setattr(analysis, "enqueue_analysis", record)
-    app.dependency_overrides[get_session] = lambda: session
+
+    async def request_session():
+        try:
+            yield session
+            await session.commit()
+        except BaseException:
+            await session.rollback()
+            raise
+
+    app.dependency_overrides[get_session] = request_session
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as http_client:
         yield http_client

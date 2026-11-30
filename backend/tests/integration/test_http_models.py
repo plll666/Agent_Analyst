@@ -189,3 +189,23 @@ async def test_unconfigured_provider_is_503(registered: httpx.AsyncClient) -> No
 
     assert response.status_code == 503
     assert _code(response) == "LLM_UNAVAILABLE"
+
+
+async def test_model_build_http_retry_reuses_version(registered: httpx.AsyncClient) -> None:
+    project = await _new_project(registered)
+    requirement = await _new_requirement(registered, project["id"])
+    fake = FakeLLM(model_payload())
+    _use(fake)
+    headers = {"Idempotency-Key": str(uuid.uuid4())}
+    path = f"/api/projects/{project['id']}/models"
+    first = await registered.post(path, json={}, headers=headers)
+    assert first.status_code == 201, first.text
+    repeated = await registered.post(path, json={}, headers=headers)
+    assert repeated.status_code == 201, repeated.text
+    assert repeated.json() == first.json()
+    assert len(fake.calls) == 1
+    conflict = await registered.post(
+        path, json={"requirement_id": requirement["id"]}, headers=headers
+    )
+    assert conflict.status_code == 409
+    assert len(fake.calls) == 1

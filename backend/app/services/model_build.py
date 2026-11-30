@@ -6,6 +6,7 @@
 """
 
 import uuid
+from collections.abc import Awaitable, Callable
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -28,6 +29,7 @@ async def build_model_version(
     client: LLMClient,
     attempts: int,
     created_by: uuid.UUID,
+    before_save: Callable[[], Awaitable[None]] | None = None,
 ) -> ModelVersion:
     """Построить и сохранить новую версию модели.
 
@@ -38,6 +40,7 @@ async def build_model_version(
         client: Клиент LLM.
         attempts: Сколько попыток дать агенту на валидный документ.
         created_by: Автор версии.
+        before_save: Recheck current authorization immediately before persistence.
 
     Returns:
         Сохранённая версия модели.
@@ -48,6 +51,8 @@ async def build_model_version(
         LLMError: провайдер недоступен.
     """
     model = await build_model(client, requirement_text=requirement.raw_text, attempts=attempts)
+    if before_save is not None:
+        await before_save()
     document = model.model_dump(mode="json")
     record = await runs.create_next_model_version(
         session,

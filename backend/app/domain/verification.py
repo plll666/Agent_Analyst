@@ -141,10 +141,18 @@ class VerificationResult(WireModel):
     related_requirements: tuple[RelatedRequirement, ...] | None = None
     duration_ms: int | None = Field(default=None, ge=0)
     error_detail: str | None = None
+    reason_code: str | None = None
 
     @model_validator(mode="after")
     def validate_property_id(self) -> VerificationResult:
-        if self.property_id is None and self.status in STATUSES_REQUIRING_PROPERTY_ID:
+        if (
+            self.property_id is None
+            and self.status in STATUSES_REQUIRING_PROPERTY_ID
+            and not (
+                self.status is VerificationStatus.TIMEOUT
+                and self.reason_code == "ANALYSIS_BUDGET_EXCEEDED"
+            )
+        ):
             raise ValueError(
                 f"статус {self.status} называет проверяемое свойство, "
                 "поэтому property_id обязателен"

@@ -151,3 +151,15 @@ Lease воркера — 45 секунд, heartbeat — 10 секунд; lease �
 Тесты БД требуют отдельного `TEST_DATABASE_URL`; рабочий DATABASE_URL не используется
 как запасной. Live LLM не включается обычным запуском тестов. CI проверяет backend
 (Ruff, mypy, pytest, миграции) и frontend (TypeScript, ESLint, тесты, сборка).
+
+
+Активные прогоны проекта ограничены `PROJECT_MAX_ACTIVE_RUNS` (по умолчанию 3).
+`LLM_MAX_CONCURRENCY` (4) задаёт общий для deployment лимит вызовов анализа через
+PostgreSQL leases, `ANALYSIS_DEADLINE_SECONDS` (900) включает ожидание очереди и
+все стадии. После отмены/аварии слоты освобождаются или истекают по lease.
+`LLM_MAX_OUTPUT_TOKENS` применяется только вместе с явно настроенным
+`LLM_TOKEN_LIMIT_PARAMETER=max_tokens` либо `max_completion_tokens`, который
+должен поддерживать провайдер. Денежный hard cap не заявляется.
+
+Резервное копирование, пробное восстановление и поиск сирот:
+[BACKUP_RESTORE.md](docs/BACKUP_RESTORE.md).

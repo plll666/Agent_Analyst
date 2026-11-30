@@ -1,13 +1,17 @@
 """HTTP replay records committed atomically with the affected resource."""
 
+import asyncio
 import hashlib
 import json
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import Request
 from fastapi.responses import JSONResponse
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from app.database.models import HttpOperation
 from app.errors import ApiError
@@ -60,3 +64,32 @@ class Operation:
                     status_code=status_code,
                 )
             )
+
+    @asynccontextmanager
+    async def execution_lock(
+        self, session: AsyncSession, timeout_seconds: int
+    ) -> AsyncIterator[None]:
+        """Serialize legacy synchronous generation without keeping a database transaction open."""
+        if self.identity is None:
+            yield
+            return
+        engine = session.bind
+        if not isinstance(engine, AsyncEngine):
+            raise RuntimeError("Synchronous generation requires an engine-bound session")
+        key = "/".join(str(part) for part in self.identity)
+        async with engine.connect() as connection:
+            connection = await connection.execution_options(isolation_level="AUTOCOMMIT")
+            try:
+                async with asyncio.timeout(timeout_seconds):
+                    await connection.execute(
+                        text("SELECT pg_advisory_lock(hashtextextended(:key, 73))"), {"key": key}
+                    )
+                    yield
+            except BaseException:
+                # Closing the physical connection also releases a lock acquired during cancellation.
+                await connection.invalidate()
+                raise
+            else:
+                await connection.execute(
+                    text("SELECT pg_advisory_unlock(hashtextextended(:key, 73))"), {"key": key}
+                )

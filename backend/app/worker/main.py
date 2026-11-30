@@ -22,6 +22,7 @@
 
 import asyncio
 import contextlib
+import hashlib
 import logging
 import os
 import uuid
@@ -69,7 +70,13 @@ from app.domain.verification import (
     VerificationStatus,
 )
 from app.repositories import runs
-from app.services.run_key import analysis_input_key, executable_snapshot
+from app.services.llm_capacity import CapacityLLMClient
+from app.services.run_key import (
+    analysis_input_key,
+    executable_snapshot,
+    model_check_config_snapshot,
+    model_check_input_key,
+)
 from app.services.storage import StorageUnavailableError
 from app.worker.artifacts import (
     DurableArtifactStore,
@@ -208,10 +215,12 @@ async def _run_agent_iteration(
         assert stored_run is not None
         expected_key = stored_run.input_key
         snapshot = stored_run.run_config
+        deadline_at = stored_run.deadline_at
     if expected_key and context.requirement_id and context.requirement_text:
         if (
             not snapshot
             or not executable_snapshot(snapshot)
+            or not await _engine_binary_available(EngineSettings.from_env())
             or analysis_input_key(
                 project_id=context.project_id,
                 requirement_id=context.requirement_id,
@@ -238,7 +247,7 @@ async def _run_agent_iteration(
                 workers=engine["workers"],
             )
         )
-        reasoning = snapshot["llm"]["reasoning"]
+        reasoning = snapshot["llm"].get("send_reasoning", snapshot["llm"]["reasoning"])
 
     if client is None:
         return await _fail_without_llm(sessionmaker, context)
@@ -356,11 +365,17 @@ async def _run_agent_iteration(
             transport_backoff_seconds=llm["transport_backoff_seconds"],
             reasoning_effort=llm["configured_reasoning_effort"],
             reasoning_supported=llm["reasoning_supported"],
+            max_output_tokens=llm.get("max_output_tokens"),
+            token_limit_parameter=llm.get("token_limit_parameter"),
         )
     owned_client = None
     if snapshot and snapshot.get("schema_version") == 2:
         owned_client = OpenAILLMClient(settings)
-        client = owned_client
+        client = (
+            CapacityLLMClient(owned_client, sessionmaker, deadline_at)
+            if deadline_at
+            else owned_client
+        )
     limits = CycleLimits(
         build_attempts=settings.max_attempts,
         max_rebuilds=MAX_REBUILDS,
@@ -465,6 +480,49 @@ async def _check_and_save(ctx: dict[str, Any], identifier: uuid.UUID) -> str:
     except VerificationNotFoundError as missing:
         raise CheckBehaviorError(str(missing)) from missing
 
+    async with session_scope(sessionmaker) as session:
+        stored_run = await session.get(Verification, identifier)
+        assert stored_run is not None
+        snapshot = stored_run.run_config
+        expected_key = stored_run.input_key
+    if expected_key:
+        current = model_check_config_snapshot()
+        compatible = (
+            snapshot is not None
+            and snapshot.get("schema_version") == 2
+            and snapshot.get("model_schema") == current["model_schema"]
+            and all(
+                snapshot.get("engine", {}).get(key) == current["engine"][key]
+                for key in ("compiler", "parser", "version", "binary_sha256")
+            )
+        )
+        if (
+            not compatible
+            or not await _engine_binary_available(EngineSettings.from_env())
+            or snapshot is None
+            or model_check_input_key(
+                project_id=run.project_id, model_version_id=run.model_version_id, snapshot=snapshot
+            )
+            != expected_key
+        ):
+            async with session_scope(sessionmaker) as session:
+                row = await session.get(Verification, identifier)
+                assert row is not None
+                row.reason_code = "CONFIGURATION_UNAVAILABLE"
+            await _finalize_crashed(
+                sessionmaker, identifier, "Сохранённая конфигурация TLC недоступна"
+            )
+            return str(VerificationStatus.ENGINE_ERROR)
+        engine_config = snapshot["engine"]
+        checker = ModelChecker(
+            replace(
+                EngineSettings.from_env(),
+                timeout_seconds=engine_config["timeout_seconds"],
+                state_limit=engine_config["state_limit"],
+                workers=engine_config["workers"],
+            )
+        )
+
     async def emit_core(stage: Stage) -> None:
         async with session_scope(sessionmaker) as session:
             if stage.state == StageState.RUNNING:
@@ -513,6 +571,16 @@ async def _check_run_is_pending(
         if row.status != VerificationStatus.PENDING:
             logger.info("прогон %s пропущен: статус %s уже записан", verification_id, row.status)
             return str(row.status)
+        if row.deadline_at is not None and row.deadline_at <= datetime.now(UTC):
+            row.reason_code = "ANALYSIS_BUDGET_EXCEEDED"
+            await runs.save_result(
+                session,
+                row.id,
+                status="TIMEOUT",
+                engine=ENGINE_WHEN_CRASHED,
+                business_summary="Исчерпан общий бюджет времени анализа",
+            )
+            return "TIMEOUT"
         if row.execution_status != "QUEUED":
             raise CheckBehaviorError(f"прогон {verification_id} уже выполняется или отменяется")
         row.execution_status = "RUNNING"
@@ -573,12 +641,21 @@ async def _run_cancellable(
                 row = await session.get(Verification, verification_id)
                 assert row is not None
                 state: str | None = row.execution_status
+                budget_exceeded = row.deadline_at is not None and row.deadline_at <= datetime.now(
+                    UTC
+                )
                 now = asyncio.get_running_loop().time()
                 if now - last_heartbeat >= get_settings().worker_heartbeat_seconds:
                     row.lease_until = datetime.now(UTC) + timedelta(
                         seconds=get_settings().worker_lease_seconds
                     )
                     last_heartbeat = now
+            if budget_exceeded:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+                await _finish_budget(sessionmaker, verification_id)
+                return "TIMEOUT"
             if state == "CANCELLING":
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -589,12 +666,16 @@ async def _run_cancellable(
             state = await session.scalar(
                 select(Verification.execution_status).where(Verification.id == verification_id)
             )
+            saved_status = await session.scalar(
+                select(Verification.status).where(Verification.id == verification_id)
+            )
         if state == "CANCELLING":
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
             await _finish_cancelled(sessionmaker, verification_id)
             return "CANCELLED"
-        return await task
+        task_result = await task
+        return saved_status if saved_status and saved_status != "PENDING" else task_result
     except BaseException:
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -842,6 +923,10 @@ async def _sweep_pending(ctx: dict[str, Any]) -> int:
             await _finish_cancelled(sessions, row.id)
             handled += 1
     for row in await _pending_rows(sessions, horizon):
+        if row.deadline_at is not None and row.deadline_at <= datetime.now(UTC):
+            await _finish_budget(sessions, row.id)
+            handled += 1
+            continue
         job_id = str(row.id)
         if row.lease_until is not None and row.lease_until <= datetime.now(UTC):
             handled += await _finalize_stale(sessions, row)
@@ -1004,3 +1089,31 @@ class WorkerSettings:
     redis_settings = RedisSettings.from_dsn(REDIS_URL)
     max_jobs = 1
     job_timeout = 900
+
+
+async def _finish_budget(sessions: async_sessionmaker[AsyncSession], identifier: uuid.UUID) -> None:
+    """Use a separate finalization transaction after cancelling local work."""
+    async with session_scope(sessions) as session:
+        row = await session.get(Verification, identifier, with_for_update=True)
+        if row is not None and row.status == "PENDING":
+            row.reason_code = "ANALYSIS_BUDGET_EXCEEDED"
+            await runs.save_result(
+                session,
+                identifier,
+                status="TIMEOUT",
+                engine=ENGINE_WHEN_CRASHED,
+                business_summary="Исчерпан общий бюджет времени анализа",
+            )
+
+
+async def _engine_binary_available(settings: EngineSettings) -> bool:
+    """The executable JAR must match the binary identity used in the cache key."""
+
+    def matches() -> bool:
+        try:
+            with settings.jar.open("rb") as stream:
+                return hashlib.file_digest(stream, "sha256").hexdigest() == settings.binary_sha256
+        except OSError:
+            return False
+
+    return await asyncio.to_thread(matches)

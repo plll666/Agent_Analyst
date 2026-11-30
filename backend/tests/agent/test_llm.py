@@ -322,3 +322,21 @@ async def test_transport_retries_are_limited() -> None:
         await client.parse(Answer, system="s", user="u", prompt_version="v1", attempts=1)
 
     assert len(calls) == 2
+
+
+async def test_explicit_output_token_limit_is_sent() -> None:
+    captured = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content))
+        return _completion('{"value": 42}')
+
+    client = _client(handler, max_output_tokens=123, token_limit_parameter="max_tokens")
+    try:
+        answer = await client.parse(
+            Answer, system="Test", user="Test", prompt_version="test", attempts=1
+        )
+        assert answer.value == 42
+        assert captured[0]["max_tokens"] == 123
+    finally:
+        await client.aclose()
