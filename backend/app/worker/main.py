@@ -26,7 +26,7 @@ import logging
 import os
 import uuid
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from arq.connections import RedisSettings
@@ -48,8 +48,9 @@ from app.agent.stages import (
     REASON_GATE_REJECTED,
     REASON_MODEL_INTERPRETATION_ERROR,
 )
+from app.config import get_settings
 from app.database.models import RunDelivery, Verification, VerificationEvent
-from app.database.session import create_engine_and_sessionmaker, session_scope
+from app.database.session import create_engine_and_sessionmaker
 from app.domain.behavioral_model import BehavioralModel, Property
 from app.domain.explanation import summary_for
 from app.domain.stages import (
@@ -75,6 +76,7 @@ from app.worker.artifacts import (
     RunArtifacts,
     StoredArtifact,
 )
+from app.worker.leases import LeaseLost, ownership, session_scope
 from app.worker.model_checker import EngineSettings, ModelChecker
 from app.worker.repository import (
     AnalysisContext,
@@ -166,7 +168,7 @@ async def run_analysis(
         return await _run_cancellable(
             sessions, identifier, _run_agent_iteration(ctx, identifier, reasoning)
         )
-    except CheckBehaviorError:
+    except (CheckBehaviorError, LeaseLost):
         raise
     except (asyncio.CancelledError, TimeoutError):
         # arq ждёт нас по job_timeout, снятие по рестарту прерывает работу
@@ -182,6 +184,8 @@ async def run_analysis(
         # обязан описать, что упало, иначе фронт показывал бы «идёт анализ».
         await _finalize_crashed(sessions, identifier, f"итерация упала: {error!r}")
         raise
+    finally:
+        ownership.set(None)
 
 
 async def _run_agent_iteration(
@@ -192,10 +196,6 @@ async def _run_agent_iteration(
     checker: ModelChecker = ctx[_ENGINE_KEY]
     store: LocalArtifactStore = ctx[_STORE_KEY]
     client: LLMClient | None = ctx.get(_LLM_KEY)
-
-    existing = await _check_run_is_pending(sessionmaker, identifier)
-    if existing is not None:
-        return existing
 
     try:
         context = await load_analysis_context(sessionmaker, identifier)
@@ -397,7 +397,7 @@ async def check_behavior(ctx: dict[str, Any], verification_id: str) -> str:
     sessions = ctx[_SESSIONS_KEY]
     try:
         return await _run_cancellable(sessions, identifier, _check_and_save(ctx, identifier))
-    except CheckBehaviorError:
+    except (CheckBehaviorError, LeaseLost):
         raise
     except (asyncio.CancelledError, TimeoutError):
         await _finalize_crashed(
@@ -409,6 +409,8 @@ async def check_behavior(ctx: dict[str, Any], verification_id: str) -> str:
     except Exception as error:
         await _finalize_crashed(sessions, identifier, f"проверка упала: {error!r}")
         raise
+    finally:
+        ownership.set(None)
 
 
 async def _check_and_save(ctx: dict[str, Any], identifier: uuid.UUID) -> str:
@@ -416,10 +418,6 @@ async def _check_and_save(ctx: dict[str, Any], identifier: uuid.UUID) -> str:
     sessionmaker = ctx[_SESSIONS_KEY]
     checker: ModelChecker = ctx[_ENGINE_KEY]
     store: LocalArtifactStore = ctx[_STORE_KEY]
-
-    existing = await _check_run_is_pending(sessionmaker, identifier)
-    if existing is not None:
-        return existing
 
     try:
         run = await load_run_context(sessionmaker, identifier)
@@ -477,6 +475,10 @@ async def _check_run_is_pending(
         if row.execution_status != "QUEUED":
             raise CheckBehaviorError(f"прогон {verification_id} уже выполняется или отменяется")
         row.execution_status = "RUNNING"
+        row.attempt += 1
+        row.lease_token = uuid.uuid4()
+        row.lease_until = datetime.now(UTC) + timedelta(seconds=get_settings().worker_lease_seconds)
+        token = row.lease_token
         row.started_at = datetime.now().astimezone()
         row.last_event_seq += 1
         session.add(
@@ -490,6 +492,7 @@ async def _check_run_is_pending(
                 occurred_at=row.started_at,
             )
         )
+    ownership.set((verification_id, token))
     return None
 
 
@@ -510,16 +513,30 @@ async def _run_cancellable(
     work: Any,
 ) -> str:
     """Следить за запросом отмены, пока локальная задача выполняется."""
+    try:
+        existing = await _check_run_is_pending(sessionmaker, verification_id)
+    except BaseException:
+        work.close()
+        raise
+    if existing is not None:
+        work.close()
+        return existing
     task = asyncio.create_task(work)
+    last_heartbeat = asyncio.get_running_loop().time()
     try:
         while not task.done():
             await asyncio.wait({task}, timeout=0.5)
             if task.done():
                 break
             async with session_scope(sessionmaker) as session:
-                state = await session.scalar(
-                    select(Verification.execution_status).where(Verification.id == verification_id)
-                )
+                row = await session.get(Verification, verification_id)
+                state = row.execution_status
+                now = asyncio.get_running_loop().time()
+                if now - last_heartbeat >= get_settings().worker_heartbeat_seconds:
+                    row.lease_until = datetime.now(UTC) + timedelta(
+                        seconds=get_settings().worker_lease_seconds
+                    )
+                    last_heartbeat = now
             if state == "CANCELLING":
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -536,9 +553,9 @@ async def _run_cancellable(
             await _finish_cancelled(sessionmaker, verification_id)
             return "CANCELLED"
         return await task
-    except asyncio.CancelledError:
+    except BaseException:
         task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
+        with contextlib.suppress(asyncio.CancelledError, Exception):
             await task
         raise
 
@@ -782,6 +799,9 @@ async def _sweep_pending(ctx: dict[str, Any]) -> int:
             handled += 1
     for row in await _pending_rows(sessions, horizon):
         job_id = str(row.id)
+        if row.lease_until is not None and row.lease_until <= datetime.now(UTC):
+            handled += await _finalize_stale(sessions, row)
+            continue
         job_status = await _job_status(pool, job_id)
         if job_status in (JobStatus.queued, JobStatus.in_progress, JobStatus.deferred):
             continue
@@ -871,6 +891,10 @@ async def _finalize_stale(
         if pending is None:
             logger.info("прогон %s уже завершён, свип не трогает", row.id)
             return False
+        record = await session.get(Verification, row.id, with_for_update=True)
+        if record.status != VerificationStatus.PENDING:
+            return False
+        record.reason_code = "WORKER_LOST"
         await runs.save_result(
             session,
             row.id,

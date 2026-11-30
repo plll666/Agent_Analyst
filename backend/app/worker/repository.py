@@ -19,7 +19,6 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.database.models import Artifact, ModelVersion, Requirement, Verification
-from app.database.session import session_scope
 from app.domain.behavioral_model import BehavioralModel, schema_hash
 from app.domain.verification import (
     RelatedRequirement,
@@ -28,6 +27,7 @@ from app.domain.verification import (
 )
 from app.repositories import runs
 from app.worker.artifacts import StoredArtifact
+from app.worker.leases import session_scope
 
 
 class VerificationNotFoundError(LookupError):

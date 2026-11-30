@@ -11,7 +11,7 @@ from app.database.models import ModelVersion, Requirement, Verification
 from app.database.session import session_scope
 from app.worker.main import _LLM_KEY, run_analysis
 from tests.agent.support import FakeLLM, cited_payload, explanation_payload
-from tests.worker.support import acceptance_model
+from tests.worker.support import acceptance_model, requires_java
 
 pytestmark = pytest.mark.integration
 
@@ -77,6 +77,7 @@ def _payload() -> dict[str, Any]:
     return cited_payload(acceptance_model(fixed=False), QUOTE)
 
 
+@requires_java
 async def test_analysis_builds_model_checks_it_and_explains(
     sessions: async_sessionmaker[AsyncSession],
     worker_ctx: dict[str, Any],

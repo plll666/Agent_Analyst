@@ -151,8 +151,10 @@ class DurableArtifactStore(LocalArtifactStore):
         build_index=None,
     ) -> list[StoredArtifact]:
         from app.services.storage import object_store
+        from app.worker.leases import ownership
 
         store = object_store()
+        attempt_token = str(ownership.get()[1]) if ownership.get() else "legacy"
         stored = []
         for run in runs:
             for kind, content in (
@@ -161,9 +163,10 @@ class DurableArtifactStore(LocalArtifactStore):
                 (_KIND_OUTPUT, run.output),
             ):
                 identifier = uuid.uuid5(
-                    uuid.UUID(verification_id), f"{build_index}/{run.property_id}/{kind}"
+                    uuid.UUID(verification_id),
+                    f"{attempt_token}/{build_index}/{run.property_id}/{kind}",
                 )
-                key = f"projects/{project_id}/verifications/{verification_id}/builds/{build_index}/properties/{run.property_id}/{identifier}"
+                key = f"projects/{project_id}/verifications/{verification_id}/attempts/{attempt_token}/builds/{build_index}/properties/{run.property_id}/{identifier}"
                 data = content.encode("utf-8")
                 uri = store.put(key, data)
                 stored.append(
