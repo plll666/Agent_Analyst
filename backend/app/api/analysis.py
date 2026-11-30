@@ -33,6 +33,7 @@ from app.repositories import projects as projects_repo
 from app.repositories import runs
 from app.repositories.runs import verification_to_domain
 from app.services import model_build
+from app.services.access import audit, require_project
 from app.services.run_key import (
     analysis_config_snapshot,
     analysis_input_key,
@@ -253,6 +254,10 @@ async def stream_events(
         last_heartbeat = asyncio.get_running_loop().time()
         while not await request.is_disconnected():
             async with session_scope() as event_session:
+                try:
+                    await require_project(event_session, project_id, user.id)
+                except ApiError:
+                    return
                 rows = list(
                     await event_session.scalars(
                         select(VerificationEvent)
@@ -305,6 +310,7 @@ async def cancel_analysis(
     user: Annotated[User, Depends(get_current_user)],
 ) -> dict[str, Any]:
     """Запросить отмену прогона, сохранив атомарный переход состояния."""
+    await require_project(session, project_id, user.id, "write", lock=True)
     await _owned_run(session, project_id, verification_id, user)
     record = await session.scalar(
         select(VerificationRecord).where(VerificationRecord.id == verification_id).with_for_update()
@@ -335,6 +341,7 @@ async def cancel_analysis(
             occurred_at=datetime.now(UTC),
         )
     )
+    audit(session, project_id, user.id, "analysis.cancel_requested", record.id)
     await session.flush()
     return _verification_out(record)
 
@@ -353,7 +360,7 @@ async def start_verification(
     Проверку выполняет воркер, а не этот запрос. Очередь пополняется после коммита,
     иначе воркер заберёт задачу раньше, чем строка станет видна другим транзакциям.
     """
-    await _owned_project(session, project_id, user)
+    await require_project(session, project_id, user.id, "write", lock=True)
     latest = await runs.latest_model_version(session, project_id, user.id)
     if latest is None:
         raise ApiError(422, VALIDATION_ERROR, "Модель ещё не построена — проверять нечего")
@@ -374,6 +381,7 @@ async def start_verification(
         input_key=model_check_input_key(project_id=project_id, model_version_id=latest.id),
         run_config=model_check_config_snapshot(),
     )
+    audit(session, project_id, user.id, "analysis.started", pending.id)
     await session.commit()
     await enqueue_check(str(pending.id))
     await session.refresh(pending)
@@ -423,7 +431,7 @@ async def start_analysis(
     движком и объясняет результат. Всё это происходит в фоне: запрос отвечает
     сразу прогоном в статусе ``PENDING``, а результат появляется позже.
     """
-    await _owned_project(session, project_id, user)
+    await require_project(session, project_id, user.id, "write", lock=True)
     requirement = await _resolve_requirement(session, project_id, payload.requirement_id, user)
     if requirement is None:
         raise ApiError(
@@ -495,6 +503,7 @@ async def start_analysis(
         input_key=input_key,
         run_config=analysis_config_snapshot(payload.reasoning),
     )
+    audit(session, project_id, user.id, "analysis.started", pending.id)
     await session.commit()
     await enqueue_analysis(str(pending.id), reasoning=payload.reasoning)
     await session.refresh(pending)
@@ -524,7 +533,7 @@ async def answer_analysis(
     нему новую версию модели. Прежние версии требования и модели остаются
     на месте — из них и складывается цепочка итераций.
     """
-    await _owned_project(session, project_id, user)
+    await require_project(session, project_id, user.id, "write", lock=True)
     record = await runs.get_verification_for_owner(session, verification_id, user.id)
     if record is None or record.project_id != project_id:
         raise ApiError(404, NOT_FOUND, "Прогон не найден в этом проекте")
@@ -578,6 +587,7 @@ async def answer_analysis(
         ),
         run_config=analysis_config_snapshot(record.reasoning),
     )
+    audit(session, project_id, user.id, "analysis.answered", pending.id)
     await session.commit()
     await enqueue_analysis(str(pending.id), reasoning=record.reasoning)
     await session.refresh(pending)
@@ -648,7 +658,7 @@ async def build_model(
     вызова LLM, чтобы не держать транзакцию на время сетевого запроса. Проверка
     модели запускается отдельно через ``POST /projects/{id}/verifications``.
     """
-    await _owned_project(session, project_id, user)
+    await require_project(session, project_id, user.id, "write", lock=True)
     requirement = await _resolve_requirement(session, project_id, payload.requirement_id, user)
     if requirement is None:
         raise ApiError(

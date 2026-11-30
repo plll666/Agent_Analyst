@@ -18,6 +18,7 @@ from app.database.models import RequirementImport, User
 from app.db import get_session
 from app.domain.importing import FILE_TOO_LARGE, ImportFailure, detect_format, extract
 from app.errors import NOT_FOUND, ApiError
+from app.services.access import require_project
 
 router = APIRouter(tags=["requirement-imports"])
 
@@ -71,7 +72,7 @@ async def upload_import(
     user: Annotated[User, Depends(get_current_user)],
 ) -> dict:
     """Извлечь текст файла и сохранить предпросмотр."""
-    await _owned_project(session, project_id, user)
+    await require_project(session, project_id, user.id, "write", lock=True)
     settings = get_settings()
     filename = Path(file.filename or "").name
     try:
