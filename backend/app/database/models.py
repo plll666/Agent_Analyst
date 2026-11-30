@@ -109,6 +109,10 @@ class Requirement(Base):
     project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id"))
     version: Mapped[int] = mapped_column(Integer)
     raw_text: Mapped[str] = mapped_column(Text)
+    parent_requirement_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("requirements.id"))
+    restored_from_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("requirements.id"))
+    origin: Mapped[str] = mapped_column(String(20), server_default=text("'UNKNOWN'"))
+    text_sha256: Mapped[str | None] = mapped_column(CHAR(64))
     paragraph_ref: Mapped[str | None] = mapped_column(String(64))
     is_current: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
     # Происхождение текста: из какого импорта подтверждён и менялся ли он
@@ -122,7 +126,16 @@ class Requirement(Base):
     created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
-    __table_args__ = (Index("ix_requirements_project_version", "project_id", text("version DESC")),)
+    __table_args__ = (
+        UniqueConstraint("project_id", "version"),
+        Index(
+            "ix_requirements_current",
+            "project_id",
+            unique=True,
+            postgresql_where=text("is_current"),
+        ),
+        Index("ix_requirements_project_version", "project_id", text("version DESC")),
+    )
 
 
 class ModelVersion(Base):
@@ -175,7 +188,9 @@ class Verification(Base):
     # стоит в очереди или работает, ``status = PENDING``, а ``execution_status``
     # показывает, что сейчас происходит (контракт спринта 3, раздел 4).
     execution_status: Mapped[str] = mapped_column(
-        String(16), server_default=text("'QUEUED'"), comment="QUEUED/RUNNING/CANCELLING/COMPLETED/FAILED/CANCELLED"
+        String(16),
+        server_default=text("'QUEUED'"),
+        comment="QUEUED/RUNNING/CANCELLING/COMPLETED/FAILED/CANCELLED",
     )
     input_key: Mapped[str | None] = mapped_column(
         String(71), comment="sha256:... зафиксированного входа; NULL у старых прогонов"
@@ -192,9 +207,7 @@ class Verification(Base):
             name="ck_verifications_status",
         ),
         CheckConstraint(
-            "execution_status IN ("
-            + ", ".join(f"'{s}'" for s in EXECUTION_STATUSES)
-            + ")",
+            "execution_status IN (" + ", ".join(f"'{s}'" for s in EXECUTION_STATUSES) + ")",
             name="ck_verifications_execution_status",
         ),
         CheckConstraint("model_auto_edited = false", name="ck_verifications_model_auto_edited"),

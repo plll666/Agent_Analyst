@@ -1,7 +1,7 @@
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Response, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -23,6 +23,7 @@ class ProjectIn(BaseModel):
 
 
 class RequirementIn(BaseModel):
+    base_requirement_id: uuid.UUID | None = None
     raw_text: str = Field(min_length=1)
     source_import_id: uuid.UUID | None = None
 
@@ -36,6 +37,11 @@ class ProjectOut(BaseModel):
 
 
 class RequirementOut(BaseModel):
+    parent_requirement_id: str | None = None
+    restored_from_id: str | None = None
+    origin: str = "UNKNOWN"
+    text_sha256: str | None = None
+    created_by: dict | None = None
     id: str
     project_id: str
     version: int
@@ -57,11 +63,21 @@ def _project_out(project: Project) -> ProjectOut:
     )
 
 
-def _requirement_out(requirement: Requirement) -> RequirementOut:
+async def _requirement_out(requirement: Requirement, session: AsyncSession) -> RequirementOut:
+    author = await session.get(User, requirement.created_by) if requirement.created_by else None
     return RequirementOut(
         id=str(requirement.id),
         project_id=str(requirement.project_id),
         version=requirement.version,
+        parent_requirement_id=str(requirement.parent_requirement_id)
+        if requirement.parent_requirement_id
+        else None,
+        restored_from_id=str(requirement.restored_from_id)
+        if requirement.restored_from_id
+        else None,
+        origin=requirement.origin,
+        created_by={"id": str(author.id), "display_name": author.display_name} if author else None,
+        text_sha256=requirement.text_sha256,
         raw_text=requirement.raw_text,
         is_current=requirement.is_current,
         created_at=requirement.created_at.isoformat(),
@@ -154,7 +170,7 @@ async def list_requirements(
     """Версии требований по убыванию номера."""
     await _owned_project(session, project_id, user)
     listed = await projects.list_requirements(session, project_id, user.id)
-    return {"items": [_requirement_out(item) for item in listed]}
+    return {"items": [await _requirement_out(item, session) for item in listed]}
 
 
 @router.post(
@@ -165,6 +181,7 @@ async def list_requirements(
 async def add_requirement(
     project_id: uuid.UUID,
     payload: RequirementIn,
+    response: Response,
     session: Annotated[AsyncSession, Depends(get_session)],
     user: Annotated[User, Depends(get_current_user)],
 ) -> RequirementOut:
@@ -189,6 +206,8 @@ async def add_requirement(
         session,
         project_id,
         raw_text=payload.raw_text,
+        base_requirement_id=payload.base_requirement_id,
+        origin="IMPORT" if source else "MANUAL",
         created_by=user.id,
         source_import_id=source.id if source else None,
         source_modified=modified,
@@ -196,7 +215,9 @@ async def add_requirement(
     )
     if created is None:
         raise ApiError(404, NOT_FOUND, "Проект не найден")
-    return _requirement_out(created)
+    if created.id == payload.base_requirement_id:
+        response.status_code = 200
+    return await _requirement_out(created, session)
 
 
 @router.get("/requirements/{requirement_id}", response_model=RequirementOut)
@@ -208,7 +229,7 @@ async def get_requirement(
     """Версия требования по id."""
     requirement = await projects.get_requirement_for_owner(session, requirement_id, user.id)
     if requirement is not None:
-        return _requirement_out(requirement)
+        return await _requirement_out(requirement, session)
     await _assert_requirement_exists(session, requirement_id)
     raise ApiError(403, FORBIDDEN, "Требование принадлежит другому пользователю")
 
@@ -217,3 +238,44 @@ async def _assert_requirement_exists(session: AsyncSession, requirement_id: uuid
     statement = select(Requirement.id).where(Requirement.id == requirement_id)
     if await session.scalar(statement) is None:
         raise ApiError(404, NOT_FOUND, "Требование не найдено")
+
+
+class RestoreIn(BaseModel):
+    base_requirement_id: uuid.UUID | None
+
+
+@router.post(
+    "/projects/{project_id}/requirements/{requirement_id}/restore",
+    status_code=201,
+    response_model=RequirementOut,
+)
+async def restore_requirement(
+    project_id: uuid.UUID,
+    requirement_id: uuid.UUID,
+    payload: RestoreIn,
+    response: Response,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    user: Annotated[User, Depends(get_current_user)],
+) -> RequirementOut:
+    """Восстановить исторический текст новой версией с проверкой базы."""
+    await _owned_project(session, project_id, user)
+    source = await session.get(Requirement, requirement_id)
+    if source is None or source.project_id != project_id:
+        raise ApiError(404, NOT_FOUND, "Версия не найдена в этом проекте")
+    created = await projects.add_requirement_version(
+        session,
+        project_id,
+        raw_text=source.raw_text,
+        created_by=user.id,
+        base_requirement_id=payload.base_requirement_id,
+        origin="RESTORE",
+        restored_from_id=source.id,
+        source_import_id=source.source_import_id,
+        source_modified=source.source_modified,
+        fragments=source.fragments,
+    )
+    if created is None:
+        raise ApiError(404, NOT_FOUND, "Проект не найден")
+    if created.id == payload.base_requirement_id:
+        response.status_code = 200
+    return await _requirement_out(created, session)

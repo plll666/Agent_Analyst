@@ -56,6 +56,7 @@ class AnalysisStartIn(BaseModel):
 
 
 class AnalysisAnswerIn(BaseModel):
+    base_requirement_id: uuid.UUID
     answer: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
@@ -540,6 +541,10 @@ async def answer_analysis(
     )
     if original is None or original.project_id != project_id:
         raise ApiError(422, VALIDATION_ERROR, "Исходная версия требования недоступна")
+    if payload.base_requirement_id != original.id:
+        raise ApiError(
+            409, "REQUIREMENT_VERSION_CONFLICT", "Базовая версия не совпадает с исходным прогоном"
+        )
     clarified_text = f"{original.raw_text}\n\nУточнение пользователя: {payload.answer}"
     if len(clarified_text) > get_settings().llm_max_input_chars:
         raise ApiError(422, VALIDATION_ERROR, "Текст превышает лимит входа настроенной LLM")
@@ -549,6 +554,8 @@ async def answer_analysis(
         session,
         project_id,
         raw_text=clarified_text,
+        base_requirement_id=payload.base_requirement_id,
+        origin="CLARIFICATION",
         created_by=user.id,
         source_import_id=original.source_import_id,
         source_modified=original.source_import_id is not None,

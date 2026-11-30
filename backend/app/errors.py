@@ -40,14 +40,20 @@ HTTP_STATUS_CODES = {
 class ApiError(Exception):
     """Ошибка с кодом из контракта и телом ``{"detail": {"code", "message"}}``."""
 
-    def __init__(self, status_code: int, code: str, message: str) -> None:
+    def __init__(
+        self, status_code: int, code: str, message: str, context: dict[str, Any] | None = None
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.code = code
         self.message = message
+        self.context = context
 
     def payload(self) -> dict[str, Any]:
-        return {"detail": {"code": self.code, "message": self.message}}
+        detail: dict[str, Any] = {"code": self.code, "message": self.message}
+        if self.context is not None:
+            detail["context"] = self.context
+        return {"detail": detail}
 
 
 def _envelope(status_code: int, code: str, message: str) -> JSONResponse:
