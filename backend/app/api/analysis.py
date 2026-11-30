@@ -34,6 +34,7 @@ from app.repositories import runs
 from app.repositories.runs import verification_to_domain
 from app.services import model_build
 from app.services.access import audit, require_project
+from app.services.idempotency import Operation
 from app.services.run_key import (
     analysis_config_snapshot,
     analysis_input_key,
@@ -353,6 +354,7 @@ async def cancel_analysis(
 )
 async def start_verification(
     project_id: uuid.UUID,
+    request: Request,
     session: Annotated[AsyncSession, Depends(get_session)],
     user: Annotated[User, Depends(get_current_user)],
 ) -> dict[str, Any]:
@@ -362,6 +364,9 @@ async def start_verification(
     иначе воркер заберёт задачу раньше, чем строка станет видна другим транзакциям.
     """
     await require_project(session, project_id, user.id, "write", lock=True)
+    operation = Operation(request, project_id, user.id, {})
+    if replay := await operation.replay(session):
+        return replay
     latest = await runs.latest_model_version(session, project_id, user.id)
     if latest is None:
         raise ApiError(422, VALIDATION_ERROR, "Модель ещё не построена — проверять нечего")
@@ -383,10 +388,11 @@ async def start_verification(
         run_config=model_check_config_snapshot(),
     )
     audit(session, project_id, user.id, "analysis.started", pending.id)
+    result = _verification_out(pending)
+    operation.save(session, result, 201)
     await session.commit()
-    await enqueue_check(str(pending.id))
-    await session.refresh(pending)
-    return _verification_out(pending)
+    await _deliver_after_commit(enqueue_check, str(pending.id))
+    return result
 
 
 def get_llm_factory() -> LLMFactory:
@@ -421,6 +427,7 @@ async def _resolve_requirement(
 @router.post("/projects/{project_id}/analyses", status_code=status.HTTP_201_CREATED)
 async def start_analysis(
     project_id: uuid.UUID,
+    request: Request,
     payload: AnalysisStartIn,
     response: Response,
     session: Annotated[AsyncSession, Depends(get_session)],
@@ -433,6 +440,9 @@ async def start_analysis(
     сразу прогоном в статусе ``PENDING``, а результат появляется позже.
     """
     await require_project(session, project_id, user.id, "write", lock=True)
+    operation = Operation(request, project_id, user.id, payload.model_dump(mode="json"))
+    if replay := await operation.replay(session):
+        return replay
     requirement = await _resolve_requirement(session, project_id, payload.requirement_id, user)
     if requirement is None:
         raise ApiError(
@@ -490,6 +500,7 @@ async def start_analysis(
                 "input_key": input_key,
                 "matched_verification_id": str(selected.id),
             }
+            operation.save(session, result, 200)
             await session.commit()
             return result
     pending = await runs.create_pending_verification(
@@ -505,15 +516,15 @@ async def start_analysis(
         run_config=analysis_config_snapshot(payload.reasoning),
     )
     audit(session, project_id, user.id, "analysis.started", pending.id)
-    await session.commit()
-    await enqueue_analysis(str(pending.id), reasoning=payload.reasoning)
-    await session.refresh(pending)
     result = _verification_out(pending)
     result["submission"] = {
         "mode": "CREATED",
         "input_key": input_key,
         "matched_verification_id": None,
     }
+    operation.save(session, result, 201)
+    await session.commit()
+    await _deliver_after_commit(enqueue_analysis, str(pending.id), reasoning=payload.reasoning)
     return result
 
 
@@ -523,6 +534,7 @@ async def start_analysis(
 )
 async def answer_analysis(
     project_id: uuid.UUID,
+    request: Request,
     verification_id: uuid.UUID,
     payload: AnalysisAnswerIn,
     session: Annotated[AsyncSession, Depends(get_session)],
@@ -535,6 +547,9 @@ async def answer_analysis(
     на месте — из них и складывается цепочка итераций.
     """
     await require_project(session, project_id, user.id, "write", lock=True)
+    operation = Operation(request, project_id, user.id, payload.model_dump(mode="json"))
+    if replay := await operation.replay(session):
+        return replay
     record = await runs.get_verification_for_owner(session, verification_id, user.id)
     if record is None or record.project_id != project_id:
         raise ApiError(404, NOT_FOUND, "Прогон не найден в этом проекте")
@@ -589,10 +604,11 @@ async def answer_analysis(
         run_config=analysis_config_snapshot(record.reasoning),
     )
     audit(session, project_id, user.id, "analysis.answered", pending.id)
+    result = _verification_out(pending)
+    operation.save(session, result, 201)
     await session.commit()
-    await enqueue_analysis(str(pending.id), reasoning=record.reasoning)
-    await session.refresh(pending)
-    return _verification_out(pending)
+    await _deliver_after_commit(enqueue_analysis, str(pending.id), reasoning=record.reasoning)
+    return result
 
 
 async def _assert_reasoning_supported(reasoning: bool | None) -> None:
@@ -695,3 +711,15 @@ async def build_model(
     finally:
         await client.aclose()
     return _model_out(record)
+
+
+async def _deliver_after_commit(enqueue, verification_id: str, **kwargs) -> None:
+    """Redis failure leaves a valid QUEUED resource and durable delivery intention."""
+    import logging
+
+    try:
+        await enqueue(verification_id, **kwargs)
+    except Exception:
+        logging.getLogger(__name__).warning(
+            "Delivery deferred for verification %s", verification_id
+        )
