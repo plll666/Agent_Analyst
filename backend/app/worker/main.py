@@ -48,7 +48,7 @@ from app.agent.stages import (
     REASON_GATE_REJECTED,
     REASON_MODEL_INTERPRETATION_ERROR,
 )
-from app.database.models import Verification, VerificationEvent
+from app.database.models import RunDelivery, Verification, VerificationEvent
 from app.database.session import create_engine_and_sessionmaker, session_scope
 from app.domain.behavioral_model import BehavioralModel, Property
 from app.domain.explanation import summary_for
@@ -761,8 +761,6 @@ async def _sweep_pending(ctx: dict[str, Any]) -> int:
         Сколько прогонов потребовали вмешательства: перевставлены или завершены.
     """
     pool = ctx.get("redis")
-    if pool is None:
-        return 0
     sessions: async_sessionmaker[AsyncSession] = ctx[_SESSIONS_KEY]
 
     # Прогоны без активной задачи: их можно перевставить или закрыть.
@@ -793,7 +791,14 @@ async def _sweep_pending(ctx: dict[str, Any]) -> int:
             handled += await _finalize_stale(sessions, row)
             continue
 
-        if await _push(pool, row):
+        async with session_scope(sessions) as session:
+            delivery = await session.get(RunDelivery, row.id)
+        try:
+            pushed = await _push(pool, row, delivery)
+        except Exception:
+            logger.warning("Delivery remains pending for verification %s", row.id)
+            continue
+        if pushed:
             handled += 1
             logger.info("прогон %s перевставлен: задача прогона %s", job_id, job_status)
 
@@ -822,14 +827,18 @@ async def _job_status(pool: Any, job_id: str) -> JobStatus | None:
         return None
 
 
-async def _push(pool: Any, row: Verification) -> bool:
+async def _push(pool: Any, row: Verification, delivery: RunDelivery | None = None) -> bool:
     """Перевставить задачу прогона: агентная для строк без модели, движковая — с.
 
     Returns:
         ``True``, если arq создал новую задачу; ``False`` — задача уже стоит
         или выполняется, вмешательства не было.
     """
-    if row.model_version_id is None:
+    if delivery is not None:
+        job = await pool.enqueue_job(
+            delivery.task_name, str(row.id), _job_id=str(row.id), **delivery.payload
+        )
+    elif row.model_version_id is None or (row.run_config and "prompts" in row.run_config):
         job = await pool.enqueue_job(
             "run_analysis", str(row.id), _job_id=str(row.id), reasoning=row.reasoning
         )

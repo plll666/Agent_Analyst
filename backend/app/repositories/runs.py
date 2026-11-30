@@ -5,7 +5,14 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.database.models import Artifact, ModelVersion, Project, Verification, VerificationEvent
+from app.database.models import (
+    Artifact,
+    ModelVersion,
+    Project,
+    RunDelivery,
+    Verification,
+    VerificationEvent,
+)
 from app.domain.verification import (
     Counterexample,
     RelatedRequirement,
@@ -174,6 +181,14 @@ async def create_pending_verification(
         created_at=datetime.now().astimezone(),
     )
     session.add(record)
+    await session.flush()
+    session.add(
+        RunDelivery(
+            verification_id=record.id,
+            task_name="run_analysis" if model_version_id is None else "check_behavior",
+            payload={"reasoning": reasoning} if model_version_id is None else {},
+        )
+    )
     await session.flush()
     return record
 
