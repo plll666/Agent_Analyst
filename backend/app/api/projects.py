@@ -30,6 +30,9 @@ class RequirementIn(BaseModel):
 
 
 class ProjectOut(BaseModel):
+    feature_capabilities: dict[str, bool] = Field(
+        default_factory=lambda: {"process_graph": True, "fix_proposals": False}
+    )
     owner_id: str
     my_role: str
     current_requirement_id: str | None
