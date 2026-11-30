@@ -6,9 +6,10 @@ import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.projects import _owned_project
@@ -19,6 +20,8 @@ from app.db import get_session
 from app.domain.importing import FILE_TOO_LARGE, ImportFailure, detect_format, extract
 from app.errors import NOT_FOUND, ApiError
 from app.services.access import require_project
+from app.services.pdf_import import extract_pdf_isolated
+from app.services.storage import ObjectMissing, StorageUnavailable, object_store, read_object
 
 router = APIRouter(tags=["requirement-imports"])
 
@@ -31,6 +34,9 @@ def _out(record: RequirementImport) -> dict:
         "format": record.format,
         "size_bytes": record.size_bytes,
         "sha256": record.sha256,
+        "page_count": record.page_count,
+        "extraction_version": record.extraction_version,
+        "created_by": str(record.created_by) if record.created_by else None,
         "raw_text": record.raw_text,
         "fragments": record.fragments,
         "warnings": record.warnings,
@@ -57,7 +63,12 @@ async def capabilities(
     await _owned_project(session, project_id, user)
     settings = get_settings()
     return {
-        "formats": ["txt", "docx"],
+        "formats": ["txt", "docx", "pdf"],
+        "pdf": {
+            "text_layer_only": True,
+            "max_pages": settings.pdf_max_pages,
+            "timeout_seconds": settings.pdf_timeout_seconds,
+        },
         "max_file_bytes": settings.import_max_file_bytes,
         "max_text_chars": settings.import_max_text_chars,
         "txt_encoding": settings.import_txt_encoding,
@@ -80,28 +91,36 @@ async def upload_import(
         data = await file.read(settings.import_max_file_bytes + 1)
         if len(data) > settings.import_max_file_bytes:
             raise ImportFailure(FILE_TOO_LARGE, "Файл превышает допустимый размер")
-        extracted = extract(
-            file_format,
-            data,
-            max_text_chars=settings.import_max_text_chars,
-            max_unpacked_bytes=settings.import_max_unpacked_bytes,
-            max_archive_entries=settings.import_max_archive_entries,
-        )
+        if file_format == "pdf":
+            extracted = await extract_pdf_isolated(
+                data,
+                max_pages=settings.pdf_max_pages,
+                max_chars=settings.import_max_text_chars,
+                timeout_seconds=settings.pdf_timeout_seconds,
+            )
+        else:
+            extracted = await asyncio.to_thread(
+                extract,
+                file_format,
+                data,
+                max_text_chars=settings.import_max_text_chars,
+                max_unpacked_bytes=settings.import_max_unpacked_bytes,
+                max_archive_entries=settings.import_max_archive_entries,
+            )
+
     except ImportFailure as error:
         code = (
-            413
-            if error.code == FILE_TOO_LARGE
-            else 415
-            if error.code == "UNSUPPORTED_FILE_TYPE"
-            else 422
+            413 if error.code == FILE_TOO_LARGE else 503 if error.code == "IMPORT_TIMEOUT" else 422
         )
         raise ApiError(code, error.code, error.message) from error
 
     import_id = uuid.uuid4()
-    storage_dir = await asyncio.to_thread(Path(settings.import_storage_dir).resolve)
-    await asyncio.to_thread(storage_dir.mkdir, parents=True, exist_ok=True)
-    path = storage_dir / str(import_id)
-    await asyncio.to_thread(path.write_bytes, data)
+    try:
+        uri = await asyncio.to_thread(
+            lambda: object_store().put(f"projects/{project_id}/imports/{import_id}/source", data)
+        )
+    except StorageUnavailable as error:
+        raise ApiError(503, "STORAGE_UNAVAILABLE", "Хранилище временно недоступно") from error
     record = RequirementImport(
         id=import_id,
         project_id=project_id,
@@ -110,18 +129,17 @@ async def upload_import(
         size_bytes=len(data),
         sha256=hashlib.sha256(data).hexdigest(),
         raw_text=extracted.raw_text,
+        page_count=extracted.page_count,
+        extraction_version=extracted.extraction_version,
         fragments=[fragment.model_dump() for fragment in extracted.fragments],
         warnings=[warning.model_dump() for warning in extracted.warnings],
-        storage_uri=str(path),
+        storage_uri=uri,
         created_by=user.id,
         created_at=datetime.now(UTC),
     )
     session.add(record)
-    try:
-        await session.commit()
-    except Exception:
-        await asyncio.to_thread(path.unlink, missing_ok=True)
-        raise
+    # Failed DB commits may leave an orphan object for a separate guarded cleanup.
+    await session.commit()
     return _out(record)
 
 
@@ -143,11 +161,23 @@ async def get_file(
     import_id: uuid.UUID,
     session: Annotated[AsyncSession, Depends(get_session)],
     user: Annotated[User, Depends(get_current_user)],
-) -> FileResponse:
+) -> Response:
     """Скачать исходный файл владельцу проекта."""
     await _owned_project(session, project_id, user)
     record = await _get(session, project_id, import_id)
-    path = Path(record.storage_uri)
-    if not await asyncio.to_thread(path.is_file):
-        raise ApiError(404, NOT_FOUND, "Исходный файл не найден")
-    return FileResponse(path, filename=record.filename, media_type="application/octet-stream")
+    try:
+        data = await asyncio.to_thread(
+            read_object, record.storage_uri, record.sha256, record.size_bytes
+        )
+    except ObjectMissing as error:
+        raise ApiError(410, "SOURCE_FILE_UNAVAILABLE", "Исходный файл утрачен") from error
+    except StorageUnavailable as error:
+        raise ApiError(503, "STORAGE_UNAVAILABLE", "Хранилище временно недоступно") from error
+    return Response(
+        data,
+        media_type="application/octet-stream",
+        headers={
+            "Cache-Control": "private, no-store",
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(record.filename)}",
+        },
+    )

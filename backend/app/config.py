@@ -26,7 +26,20 @@ class Settings(BaseSettings):
     # и от разбора, который упирается не в лимит текста, а в лимит разбора.
     import_max_unpacked_bytes: int = 64 * 1024 * 1024
     import_max_archive_entries: int = 10_000
+    pdf_max_pages: int = 200
+    pdf_timeout_seconds: int = 30
     import_storage_dir: str = "data/requirement-imports"
+    storage_backend: str = "s3"
+    s3_endpoint_url: str | None = None
+    s3_region: str = "us-east-1"
+    s3_bucket: str = "agent-analyst-artifacts"
+    s3_access_key_id: str | None = None
+    s3_secret_access_key: str | None = None
+    s3_session_token: str | None = None
+    s3_addressing_style: str = "path"
+    s3_connect_timeout_seconds: int = 5
+    s3_read_timeout_seconds: int = 30
+    s3_max_attempts: int = 3
     llm_max_input_chars: int = 200_000
 
 

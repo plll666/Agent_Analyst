@@ -164,7 +164,6 @@ async def test_analysis_checks_snapshotted_requirement(
             raw_text=REQUIREMENT + "\n\nУточнение пользователя: совсем другой текст.",
             is_current=True,
         )
-        session.add(newer)
         previous = await session.scalar(
             select(Requirement.id).where(
                 Requirement.project_id == record.project_id,
@@ -175,6 +174,7 @@ async def test_analysis_checks_snapshotted_requirement(
         await session.execute(
             update(Requirement).where(Requirement.id == previous).values(is_current=False)
         )
+        session.add(newer)
 
     client = FakeLLM(_payload(), explanation_payload())
     ctx = {**worker_ctx, _LLM_KEY: client}

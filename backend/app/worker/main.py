@@ -68,7 +68,13 @@ from app.domain.verification import (
 )
 from app.repositories import runs
 from app.services.run_key import analysis_input_key
-from app.worker.artifacts import LocalArtifactStore, RunArtifacts, StoredArtifact
+from app.services.storage import StorageUnavailable
+from app.worker.artifacts import (
+    DurableArtifactStore,
+    LocalArtifactStore,
+    RunArtifacts,
+    StoredArtifact,
+)
 from app.worker.model_checker import EngineSettings, ModelChecker
 from app.worker.repository import (
     AnalysisContext,
@@ -225,6 +231,7 @@ async def _run_agent_iteration(
     # и последняя версия артефактов должна заменить предыдущую, а не задвоиться.
     artifacts: dict[str, StoredArtifact] = {}
     active_check: Stage | None = None
+    storage_failed = False
 
     async def check_property(model: BehavioralModel, prop: Property) -> VerificationResult:
         async def emit_core(stage: Stage) -> None:
@@ -238,17 +245,27 @@ async def _run_agent_iteration(
             await emit_stage(stage)
 
         outcome = await checker.check(model, prop, emit_stage=emit_core)
-        for stored in store.save_run(
-            str(context.verification_id),
-            [
-                RunArtifacts(
-                    property_id=prop.id,
-                    spec=outcome.spec.tla,
-                    cfg=outcome.spec.cfg,
-                    output=outcome.output,
-                )
-            ],
-        ):
+        nonlocal storage_failed
+        try:
+            stored_files = await asyncio.to_thread(
+                store.save_run,
+                str(context.verification_id),
+                [
+                    RunArtifacts(
+                        property_id=prop.id,
+                        spec=outcome.spec.tla,
+                        cfg=outcome.spec.cfg,
+                        output=outcome.output,
+                    )
+                ],
+                project_id=context.project_id,
+                model_version_id=context.model_version_id,
+                build_index=active_check.build_index if active_check else 0,
+            )
+        except StorageUnavailable:
+            storage_failed = True
+            raise
+        for stored in stored_files:
             artifacts[stored.storage_uri] = stored
         return outcome.result
 
@@ -335,6 +352,12 @@ async def _run_agent_iteration(
 
     if artifacts:
         await save_artifact_rows(sessionmaker, context, list(artifacts.values()))
+    if storage_failed:
+        async with session_scope(sessionmaker) as session:
+            row = await session.get(Verification, identifier, with_for_update=True)
+            row.reason_code = "STORAGE_UNAVAILABLE"
+        await _finalize_crashed(sessionmaker, identifier, "Обязательные артефакты не сохранены")
+        return str(VerificationStatus.ENGINE_ERROR)
     if iteration.result is not None:
         await save_result(sessionmaker, context, iteration.result, iteration.explanation)
 
@@ -664,7 +687,8 @@ async def _check_model(
     outcomes = [
         await checker.check(model, prop, emit_stage=emit_stage) for prop in model.properties
     ]
-    stored = store.save_run(
+    stored = await asyncio.to_thread(
+        store.save_run,
         str(run.verification_id),
         [
             RunArtifacts(
@@ -675,6 +699,9 @@ async def _check_model(
             )
             for prop, outcome in zip(model.properties, outcomes, strict=True)
         ],
+        project_id=run.project_id,
+        model_version_id=run.model_version_id,
+        build_index=0,
     )
     await save_artifact_rows(sessionmaker, run, stored)
     return combine([outcome.result for outcome in outcomes])
@@ -869,7 +896,7 @@ async def startup(ctx: dict[str, Any]) -> None:
     ctx["db_engine"] = engine
     ctx[_SESSIONS_KEY] = sessionmaker
     ctx[_ENGINE_KEY] = ModelChecker(EngineSettings.from_env())
-    ctx[_STORE_KEY] = LocalArtifactStore.from_env()
+    ctx[_STORE_KEY] = DurableArtifactStore.from_env()
     ctx[_LLM_KEY] = client_from_env() if LLMSettings.from_env().is_configured else None
     ctx[_SWEEP_TASK_KEY] = asyncio.create_task(_sweep_loop(ctx))
     ctx["started"] = True

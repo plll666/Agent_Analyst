@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
-from app.api import analysis, auth, members, profile, projects, requirement_imports
+from app.api import analysis, artifacts, auth, members, profile, projects, requirement_imports
 from app.db import dispose_engine, open_database
 from app.errors import install_exception_handlers
 from app.queue import close_queue, open_queue
@@ -33,6 +33,7 @@ app = FastAPI(
 install_exception_handlers(app)
 
 for router in (
+    artifacts.router,
     members.router,
     auth.router,
     projects.router,

@@ -27,7 +27,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 # Форматы и коды ошибок контракта (раздел 2.2).
 FORMAT_TXT = "txt"
 FORMAT_DOCX = "docx"
-SUPPORTED_FORMATS: tuple[str, ...] = (FORMAT_TXT, FORMAT_DOCX)
+SUPPORTED_FORMATS: tuple[str, ...] = (FORMAT_TXT, FORMAT_DOCX, "pdf")
 
 FILE_TOO_LARGE = "FILE_TOO_LARGE"
 UNSUPPORTED_FILE_TYPE = "UNSUPPORTED_FILE_TYPE"
@@ -60,6 +60,7 @@ class Fragment(BaseModel):
     start: int = Field(ge=0)
     end: int = Field(ge=0)
     source_locator: str | None = Field(default=None, max_length=256)
+    page_number: int | None = Field(default=None, ge=1)
 
     @model_validator(mode="after")
     def validate_bounds(self) -> Fragment:
@@ -74,6 +75,7 @@ class ImportWarning(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    pages: list[int] = Field(default_factory=list)
     code: str = Field(min_length=1, max_length=64)
     message: str = Field(min_length=1, max_length=500)
 
@@ -83,6 +85,8 @@ class ExtractedDocument(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    page_count: int | None = None
+    extraction_version: str = "text-docx-v1"
     raw_text: str
     fragments: tuple[Fragment, ...]
     warnings: tuple[ImportWarning, ...] = ()
@@ -103,11 +107,13 @@ def detect_format(filename: str) -> str:
     suffix = Path(filename).suffix.lower()
     if suffix == ".txt":
         return FORMAT_TXT
+    if suffix == ".pdf":
+        return "pdf"
     if suffix == ".docx":
         return FORMAT_DOCX
     raise ImportFailure(
         UNSUPPORTED_FILE_TYPE,
-        f"Поддерживаются только TXT и DOCX, а получен файл {Path(filename).name or '(без имени)'}",
+        f"Поддерживаются TXT, DOCX и PDF, а получен файл {Path(filename).name or '(без имени)'}",
     )
 
 

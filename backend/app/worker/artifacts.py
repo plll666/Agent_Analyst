@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -50,6 +51,11 @@ class StoredArtifact:
     storage_uri: str
     sha256: str
     size_bytes: int
+    id: uuid.UUID | None = None
+    model_version_id: uuid.UUID | None = None
+    build_index: int | None = None
+    property_id: str | None = None
+    filename: str | None = None
 
 
 class LocalArtifactStore:
@@ -76,7 +82,15 @@ class LocalArtifactStore:
         """Корень хранилища: его полезно знать тестам и диагностике."""
         return self._root
 
-    def save_run(self, verification_id: str, runs: Sequence[RunArtifacts]) -> list[StoredArtifact]:
+    def save_run(
+        self,
+        verification_id: str,
+        runs: Sequence[RunArtifacts],
+        *,
+        project_id=None,
+        model_version_id=None,
+        build_index=None,
+    ) -> list[StoredArtifact]:
         """Сохранить всё, что относится к одному прогону.
 
         Args:
@@ -87,6 +101,8 @@ class LocalArtifactStore:
             Метаданные сохранённых файлов, готовые к записи в ``artifacts``.
         """
         target = self._root / verification_id
+        if build_index is not None:
+            target = target / f"build-{build_index}"
         target.mkdir(parents=True, exist_ok=True)
         return [stored for run in runs for stored in self._write(target, run.property_id, run)]
 
@@ -119,4 +135,48 @@ class LocalArtifactStore:
                     size_bytes=len(payload),
                 )
             )
+        return stored
+
+
+class DurableArtifactStore(LocalArtifactStore):
+    """Store worker artifacts through the same immutable object backend as imports."""
+
+    def save_run(
+        self,
+        verification_id: str,
+        runs: Sequence[RunArtifacts],
+        *,
+        project_id=None,
+        model_version_id=None,
+        build_index=None,
+    ) -> list[StoredArtifact]:
+        from app.services.storage import object_store
+
+        store = object_store()
+        stored = []
+        for run in runs:
+            for kind, content in (
+                (_KIND_SPEC, run.spec),
+                (_KIND_CONFIG, run.cfg),
+                (_KIND_OUTPUT, run.output),
+            ):
+                identifier = uuid.uuid5(
+                    uuid.UUID(verification_id), f"{build_index}/{run.property_id}/{kind}"
+                )
+                key = f"projects/{project_id}/verifications/{verification_id}/builds/{build_index}/properties/{run.property_id}/{identifier}"
+                data = content.encode("utf-8")
+                uri = store.put(key, data)
+                stored.append(
+                    StoredArtifact(
+                        kind=kind,
+                        storage_uri=uri,
+                        sha256=hashlib.sha256(data).hexdigest(),
+                        size_bytes=len(data),
+                        id=identifier,
+                        model_version_id=model_version_id,
+                        build_index=build_index,
+                        property_id=run.property_id,
+                        filename=_FILENAMES[kind].format(property=run.property_id),
+                    )
+                )
         return stored

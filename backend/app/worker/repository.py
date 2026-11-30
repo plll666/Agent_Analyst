@@ -309,9 +309,12 @@ async def save_artifact_rows(
         session.add_all(
             [
                 Artifact(
-                    id=uuid.uuid4(),
+                    id=artifact.id or uuid.uuid4(),
                     project_id=run.project_id,
-                    model_version_id=run.model_version_id,
+                    model_version_id=artifact.model_version_id or run.model_version_id,
+                    build_index=artifact.build_index,
+                    property_id=artifact.property_id,
+                    filename=artifact.filename,
                     verification_id=run.verification_id,
                     kind=artifact.kind,
                     storage_uri=artifact.storage_uri,
