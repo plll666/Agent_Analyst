@@ -67,3 +67,21 @@ async def test_redis_failure_and_http_replay(
         )
         == 1
     )
+
+    resource_path = f"{base}/verifications/{created.json()['id']}"
+    resource = (await registered.get(resource_path)).json()
+    assert resource["created_by"]["display_name"] == "Анна"
+    assert resource["freshness"]["requirement"] == "CURRENT"
+    assert resource["freshness"]["configuration"] == "MATCH"
+    changed = await registered.post(
+        f"{base}/requirements",
+        json={"raw_text": "Changed", "base_requirement_id": requirement.json()["id"]},
+    )
+    assert changed.status_code == 201
+    resource = (await registered.get(resource_path)).json()
+    assert resource["freshness"]["requirement"] == "PREVIOUS"
+    assert resource["freshness"]["configuration"] == "MATCH"
+    monkeypatch.setenv("LLM_CONFIGURATION_VERSION", "new")
+    resource = (await registered.get(resource_path)).json()
+    assert resource["freshness"]["requirement"] == "PREVIOUS"
+    assert resource["freshness"]["configuration"] == "DIFFERENT"

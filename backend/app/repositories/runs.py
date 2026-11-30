@@ -156,6 +156,8 @@ async def create_pending_verification(
     reasoning: bool | None = None,
     input_key: str | None = None,
     run_config: dict[str, Any] | None = None,
+    created_by: uuid.UUID | None = None,
+    parent_verification_id: uuid.UUID | None = None,
 ) -> Verification:
     """Завести прогон в статусе ``PENDING``; ``business_summary`` пока пуст.
 
@@ -174,6 +176,8 @@ async def create_pending_verification(
         status="PENDING",
         engine=engine,
         reasoning=reasoning,
+        created_by=created_by,
+        parent_verification_id=parent_verification_id,
         input_key=input_key,
         run_config=run_config,
         execution_status="QUEUED",
