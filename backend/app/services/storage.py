@@ -1,6 +1,7 @@
 """Private immutable object storage shared by API and workers."""
 
 import hashlib
+import uuid
 from pathlib import Path
 from typing import BinaryIO, Protocol, cast
 from urllib.parse import urlparse
@@ -10,6 +11,7 @@ from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
 from app.config import Settings, get_settings
+from app.services.diagnostics import event
 
 
 class StorageUnavailableError(Exception):
@@ -85,6 +87,13 @@ class S3ObjectStore:
         )
 
     def put(self, key: str, data: bytes) -> str:
+        operation_id = str(uuid.uuid4())
+        event(
+            "storage.put.started",
+            dependency="s3",
+            storage_operation_id=operation_id,
+            size_bytes=len(data),
+        )
         digest = hashlib.sha256(data).hexdigest()
         uri = f"s3://{self.bucket}/{key}"
         try:
@@ -95,6 +104,7 @@ class S3ObjectStore:
             # A timeout may follow a successful write. Confirm bytes before reporting success.
             try:
                 self.read(uri, digest, len(data))
+                event("storage.put.confirmed", dependency="s3", storage_operation_id=operation_id)
                 return uri
             except (StorageUnavailableError, ObjectMissingError):
                 raise StorageUnavailableError("Object upload failed") from error
@@ -107,6 +117,7 @@ class S3ObjectStore:
                 raise StorageUnavailableError("Object metadata mismatch")
         except (BotoCoreError, ClientError) as error:
             raise StorageUnavailableError("Object verification failed") from error
+        event("storage.put.confirmed", dependency="s3", storage_operation_id=operation_id)
         return uri
 
     def read(self, uri: str, sha256: str, size: int) -> bytes:
@@ -150,6 +161,13 @@ def verified_file(uri: str, sha256: str, size: int) -> BinaryIO:
     """Spool and verify a download with bounded RAM before serving any bytes."""
     import tempfile
 
+    operation_id = str(uuid.uuid4())
+    event(
+        "storage.read.started",
+        dependency="s3" if uri.startswith("s3://") else "local",
+        storage_operation_id=operation_id,
+        size_bytes=size,
+    )
     target = tempfile.TemporaryFile()  # noqa: SIM115 - ownership transferred to response
     source = None
     try:
@@ -176,6 +194,7 @@ def verified_file(uri: str, sha256: str, size: int) -> BinaryIO:
         if total != size or digest.hexdigest() != sha256:
             raise StorageUnavailableError("Object integrity check failed")
         target.seek(0)
+        event("storage.read.verified", storage_operation_id=operation_id, size_bytes=total)
         return cast(BinaryIO, target)
     except (FileNotFoundError, ObjectMissingError) as error:
         target.close()

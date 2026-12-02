@@ -1,12 +1,17 @@
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+import logging
+import uuid
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from contextlib import asynccontextmanager, suppress
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from starlette.responses import Response
 
 from app.api import (
     analysis,
     artifacts,
     auth,
+    diagnostics,
     members,
     process_graph,
     profile,
@@ -14,8 +19,10 @@ from app.api import (
     requirement_imports,
 )
 from app.db import dispose_engine, open_database
-from app.errors import install_exception_handlers
+from app.errors import ApiError, install_exception_handlers
 from app.queue import close_queue, open_queue
+from app.services.diagnostics import bind, event, failure
+from app.services.diagnostics import context as diagnostic_context
 
 API_PREFIX = "/api"
 
@@ -23,6 +30,7 @@ API_PREFIX = "/api"
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
     """Поднять пул БД и брокер, оба закрыть при остановке процесса."""
+    logging.getLogger("instructor").setLevel(logging.CRITICAL)
     open_database()
     await open_queue()
     yield
@@ -39,9 +47,45 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+
+@app.middleware("http")
+async def correlate(
+    request: Request, call_next: Callable[[Request], Awaitable[Response]]
+) -> Response:
+    """Give each HTTP request a safe correlation ID, including unexpected failures."""
+    request_id = str(uuid.uuid4())
+    marker = diagnostic_context.set({"request_id": request_id})
+    parts = request.url.path.split("/")
+    for resource, field in (
+        ("projects", "project_id"),
+        ("verifications", "verification_id"),
+        ("analyses", "verification_id"),
+    ):
+        if resource in parts:
+            index = parts.index(resource) + 1
+            if index < len(parts):
+                with suppress(ValueError):
+                    bind(**{field: str(uuid.UUID(parts[index]))})
+    try:
+        try:
+            response = await call_next(request)
+        except Exception as error:
+            failure("http.failed", error)
+            response = JSONResponse(
+                ApiError(500, "INTERNAL_ERROR", "Внутренняя ошибка сервера").payload(),
+                status_code=500,
+            )
+        response.headers["X-Request-ID"] = request_id
+        event("http.finished", method=request.method, status_code=response.status_code)
+        return response
+    finally:
+        diagnostic_context.reset(marker)
+
+
 install_exception_handlers(app)
 
 for router in (
+    diagnostics.router,
     process_graph.router,
     artifacts.router,
     members.router,

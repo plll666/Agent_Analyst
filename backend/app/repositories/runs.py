@@ -28,6 +28,7 @@ from app.domain.verification import (
 )
 from app.errors import ApiError
 from app.services.access import accessible_projects
+from app.services.diagnostics import context as diagnostic_context
 
 
 async def create_model_version(
@@ -203,6 +204,9 @@ async def create_pending_verification(
         input_key=input_key,
         run_config=run_config,
         execution_status="QUEUED",
+        request_id=uuid.UUID(diagnostic_context.get()["request_id"])
+        if diagnostic_context.get().get("request_id")
+        else None,
         deadline_at=datetime.now(UTC)
         + timedelta(
             seconds=(run_config or {}).get(

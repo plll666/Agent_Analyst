@@ -23,6 +23,7 @@ import asyncio
 import logging
 import os
 import time
+import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol, TypeVar
@@ -35,6 +36,16 @@ from instructor.core.exceptions import InstructorRetryException
 from pydantic import BaseModel
 
 from app.agent import tls
+from app.services.diagnostics import (
+    bind as diagnostic_bind,
+)
+from app.services.diagnostics import context as diagnostic_context
+from app.services.diagnostics import (
+    event as diagnostic_event,
+)
+from app.services.diagnostics import (
+    failure as diagnostic_failure,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -197,12 +208,44 @@ class OpenAILLMClient:
             else openai.DefaultAsyncHttpxClient(verify=tls.client_context()),
         )
         self._client: AsyncInstructor = from_openai(self._api, mode=mode)
+        self._client.on("completion:kwargs", _wire_started)
+        self._client.on("completion:response", _wire_response)
+        self._client.on("completion:error", _wire_failed)
+        self._client.on("parse:error", _wire_invalid)
 
     async def aclose(self) -> None:
         """Закрыть соединения SDK."""
         await self._api.close()
 
     async def parse(
+        self,
+        response_model: type[ModelT],
+        *,
+        system: str,
+        user: str,
+        prompt_version: str,
+        attempts: int,
+        context: Mapping[str, Any] | None = None,
+        reasoning: bool | None = None,
+    ) -> ModelT:
+        """Trace actual provider attempts without retaining prompts or headers."""
+        marker = diagnostic_context.set(
+            {**diagnostic_context.get(), "prompt_version": prompt_version}
+        )
+        try:
+            return await self._parse_impl(
+                response_model,
+                system=system,
+                user=user,
+                prompt_version=prompt_version,
+                attempts=attempts,
+                context=context,
+                reasoning=reasoning,
+            )
+        finally:
+            diagnostic_context.reset(marker)
+
+    async def _parse_impl(
         self,
         response_model: type[ModelT],
         *,
@@ -299,7 +342,7 @@ class OpenAILLMClient:
         delay = self._settings.transport_backoff_seconds * (2**attempt)
         logger.warning(
             "llm: временный отказ провайдера (%s), повтор %s/%s через %.1f с",
-            error,
+            type(error).__name__,
             attempt + 1,
             self._settings.transport_retries,
             delay,
@@ -410,3 +453,33 @@ def _log_call(model: str, prompt_version: str, started: float, completion: Any) 
         getattr(details, "reasoning_tokens", None),
         int((time.monotonic() - started) * 1000),
     )
+
+
+def _wire_started(*_args: Any, **kwargs: Any) -> None:
+    """A fresh ID is allocated for each real provider attempt, including retries."""
+    diagnostic_bind(call_id=str(uuid.uuid4()))
+    diagnostic_event("llm.started", dependency="llm", model=kwargs.get("model"))
+
+
+def _wire_response(completion: Any) -> None:
+    """Log only provider-supplied counters; missing usage remains null."""
+    usage = getattr(completion, "usage", None)
+    details = getattr(usage, "completion_tokens_details", None)
+    diagnostic_event(
+        "llm.response",
+        dependency="llm",
+        input_tokens=getattr(usage, "prompt_tokens", None),
+        output_tokens=getattr(usage, "completion_tokens", None),
+        total_tokens=getattr(usage, "total_tokens", None),
+        reasoning_tokens=getattr(details, "reasoning_tokens", None),
+    )
+
+
+def _wire_failed(error: Exception, **_kwargs: Any) -> None:
+    """Never copy provider exception text or authentication headers into logs."""
+    diagnostic_failure("llm.failed", error)
+
+
+def _wire_invalid(error: Exception, **_kwargs: Any) -> None:
+    """Link validation failures and subsequent retries to the actual call ID."""
+    diagnostic_failure("llm.invalid_response", error)

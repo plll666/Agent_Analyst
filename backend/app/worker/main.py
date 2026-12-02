@@ -35,6 +35,7 @@ from arq.connections import RedisSettings
 from arq.jobs import Job, JobStatus
 from pydantic import ValidationError
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.agent.explainer import explain_result
@@ -51,7 +52,7 @@ from app.agent.stages import (
     REASON_MODEL_INTERPRETATION_ERROR,
 )
 from app.config import get_settings
-from app.database.models import RunDelivery, Verification, VerificationEvent
+from app.database.models import RunDelivery, Verification, VerificationEvent, WorkerState
 from app.database.session import create_engine_and_sessionmaker
 from app.domain.behavioral_model import BehavioralModel, Property
 from app.domain.explanation import summary_for
@@ -70,6 +71,18 @@ from app.domain.verification import (
     VerificationStatus,
 )
 from app.repositories import runs
+from app.services.diagnostics import (
+    bind as diagnostic_bind,
+)
+from app.services.diagnostics import (
+    context as diagnostic_context,
+)
+from app.services.diagnostics import (
+    event as diagnostic_event,
+)
+from app.services.diagnostics import (
+    failure as diagnostic_failure,
+)
 from app.services.llm_capacity import CapacityLLMClient
 from app.services.run_key import (
     analysis_input_key,
@@ -194,6 +207,7 @@ async def run_analysis(
         raise
     finally:
         ownership.set(None)
+        diagnostic_context.set({})
 
 
 async def _run_agent_iteration(
@@ -314,6 +328,14 @@ async def _run_agent_iteration(
         граф сообщает причину, а воркер решает, как она выглядит в истории.
         """
         nonlocal active_check
+        if isinstance(event, Stage):
+            diagnostic_event(
+                "stage.updated",
+                stage_id=event.stage_id,
+                stage=event.name,
+                state=str(event.state),
+                duration_ms=event.duration_ms,
+            )
         if isinstance(event, Stage):
             if event.scope is StageScope.AGENT and event.name == "check":
                 active_check = event if event.state is StageState.RUNNING else None
@@ -467,6 +489,7 @@ async def check_behavior(ctx: dict[str, Any], verification_id: str) -> str:
         raise
     finally:
         ownership.set(None)
+        diagnostic_context.set({})
 
 
 async def _check_and_save(ctx: dict[str, Any], identifier: uuid.UUID) -> str:
@@ -524,6 +547,13 @@ async def _check_and_save(ctx: dict[str, Any], identifier: uuid.UUID) -> str:
         )
 
     async def emit_core(stage: Stage) -> None:
+        diagnostic_event(
+            "stage.updated",
+            stage_id=stage.stage_id,
+            stage=stage.name,
+            state=str(stage.state),
+            duration_ms=stage.duration_ms,
+        )
         async with session_scope(sessionmaker) as session:
             if stage.state == StageState.RUNNING:
                 await _ensure_not_cancelled(session, identifier)
@@ -588,6 +618,14 @@ async def _check_run_is_pending(
         row.lease_token = uuid.uuid4()
         row.lease_until = datetime.now(UTC) + timedelta(seconds=get_settings().worker_lease_seconds)
         token = row.lease_token
+        diagnostic_bind(
+            request_id=str(row.request_id) if row.request_id else None,
+            project_id=str(row.project_id),
+            verification_id=str(row.id),
+            job_id=str(row.id),
+            attempt_id=str(token),
+        )
+        diagnostic_event("worker.claimed", attempt=row.attempt)
         row.started_at = datetime.now().astimezone()
         row.last_event_seq += 1
         session.add(
@@ -1041,6 +1079,10 @@ async def _sweep_loop(ctx: dict[str, Any]) -> None:
     while True:
         try:
             await asyncio.sleep(_SWEEP_INTERVAL_SECONDS)
+            try:
+                await _report_worker(ctx)
+            except Exception as error:
+                diagnostic_failure("worker.health_report_failed", error)
             await _sweep_pending(ctx)
         except asyncio.CancelledError:
             raise
@@ -1054,12 +1096,15 @@ async def startup(ctx: dict[str, Any]) -> None:
     Свип запускается фоново и перевставляет потерянные прогоны: его период и
     дедлайн зависят от ``job_timeout``, а не от типа задачи.
     """
+    logging.getLogger("instructor").setLevel(logging.CRITICAL)
     engine, sessionmaker = create_engine_and_sessionmaker()
     ctx["db_engine"] = engine
     ctx[_SESSIONS_KEY] = sessionmaker
     ctx[_ENGINE_KEY] = ModelChecker(EngineSettings.from_env())
     ctx[_STORE_KEY] = DurableArtifactStore.from_env()
     ctx[_LLM_KEY] = client_from_env() if LLMSettings.from_env().is_configured else None
+    ctx["worker_id"] = uuid.uuid4()
+    await _report_worker(ctx)
     ctx[_SWEEP_TASK_KEY] = asyncio.create_task(_sweep_loop(ctx))
     ctx["started"] = True
 
@@ -1117,3 +1162,32 @@ async def _engine_binary_available(settings: EngineSettings) -> bool:
             return False
 
     return await asyncio.to_thread(matches)
+
+
+async def _report_worker(ctx: dict[str, Any]) -> None:
+    """Persist nonsecret worker capabilities for the protected operator endpoint."""
+    available = await _engine_binary_available(ctx[_ENGINE_KEY].settings)
+    try:
+        queue_available = (
+            bool(await asyncio.wait_for(ctx["redis"].ping(), 1)) if ctx.get("redis") else False
+        )
+    except Exception:
+        queue_available = False
+    payload = {
+        "tlc_binary_verified": available,
+        "llm_configured": LLMSettings.from_env().is_configured,
+        "queue_available": queue_available,
+    }
+    async with session_scope(ctx[_SESSIONS_KEY]) as session:
+        statement = insert(WorkerState).values(
+            id=ctx["worker_id"], updated_at=datetime.now(UTC), capabilities=payload
+        )
+        await session.execute(
+            statement.on_conflict_do_update(
+                index_elements=[WorkerState.id],
+                set_={
+                    "updated_at": statement.excluded.updated_at,
+                    "capabilities": statement.excluded.capabilities,
+                },
+            )
+        )

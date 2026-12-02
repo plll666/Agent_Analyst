@@ -195,6 +195,7 @@ class Verification(Base):
     project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id"))
     model_version_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("model_versions.id"))
     requirement_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("requirements.id"))
+    request_id: Mapped[uuid.UUID | None] = mapped_column()
     created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"))
     cancel_requested_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"))
     parent_verification_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("verifications.id"))
@@ -257,6 +258,8 @@ class Verification(Base):
         Index("ix_verifications_requirement_id", "requirement_id"),
         Index("ix_verifications_project_property", "project_id", "property_id"),
         Index("ix_verifications_project_input_key", "project_id", "input_key"),
+        Index("ix_verifications_execution_created", "execution_status", "created_at"),
+        Index("ix_verifications_deadline", "deadline_at"),
     )
 
 
@@ -339,3 +342,10 @@ class LLMSlot(Base):
     slot: Mapped[int] = mapped_column(Integer, primary_key=True)
     token: Mapped[uuid.UUID | None] = mapped_column()
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class WorkerState(Base):
+    __tablename__ = "worker_states"
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    capabilities: Mapped[dict[str, Any]] = mapped_column(JSONB)

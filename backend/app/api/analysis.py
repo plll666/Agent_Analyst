@@ -35,6 +35,15 @@ from app.repositories import runs
 from app.repositories.runs import verification_to_domain
 from app.services import model_build
 from app.services.access import audit, require_project
+from app.services.diagnostics import (
+    bind as diagnostic_bind,
+)
+from app.services.diagnostics import (
+    event as diagnostic_event,
+)
+from app.services.diagnostics import (
+    failure as diagnostic_failure,
+)
 from app.services.idempotency import Operation
 from app.services.llm_capacity import CapacityLLMClient
 from app.services.run_key import (
@@ -108,6 +117,7 @@ def _verification_out(record: VerificationRecord) -> dict[str, Any]:
             "requirement_id": (str(record.requirement_id) if record.requirement_id else None),
             "reasoning": record.reasoning,
             "reasoning_info": record.reasoning_info,
+            "request_id": str(record.request_id) if record.request_id else None,
             "created_by": {"id": str(record.created_by), "display_name": None}
             if record.created_by
             else None,
@@ -826,12 +836,17 @@ async def _deliver_after_commit(
     """Redis failure leaves a valid QUEUED resource and durable delivery intention."""
     import logging
 
+    diagnostic_bind(verification_id=verification_id, job_id=verification_id)
     try:
         await enqueue(verification_id, **kwargs)
-    except Exception:
+    except Exception as error:
+        diagnostic_failure("queue.delivery_deferred", error)
         logging.getLogger(__name__).warning(
             "Delivery deferred for verification %s", verification_id
         )
+
+    else:
+        diagnostic_event("queue.delivery_confirmed", dependency="redis")
 
 
 async def _verification_resource(
