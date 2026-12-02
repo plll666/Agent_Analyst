@@ -85,8 +85,7 @@ cd frontend && npm run dev
 сегментом на странице «Профиль» (`/profile`), выбор сохраняется в `localStorage`.
 Там же — сводка по проектам, версиям требований и прогонам.
 
-Объектное хранилище для артефактов прогонов подключается отдельно:
-`docker compose --profile storage up -d`.
+Объектное хранилище MinIO и создание закрытого бакета входят в обычный запуск Compose.
 
 ## Структура
 
@@ -151,6 +150,15 @@ Lease воркера — 45 секунд, heartbeat — 10 секунд; lease �
 Тесты БД требуют отдельного `TEST_DATABASE_URL`; рабочий DATABASE_URL не используется
 как запасной. Live LLM не включается обычным запуском тестов. CI проверяет backend
 (Ruff, mypy, pytest, миграции) и frontend (TypeScript, ESLint, тесты, сборка).
+
+Сквозной backend-тест `tests/integration/test_sprint4_queue_tlc.py` требует также
+`TEST_REDIS_URL` отдельного тестового Redis и `TLA_TOOLS_JAR` настоящего TLC.
+Он проверяет HTTP → Redis/arq → TLC → PostgreSQL, идемпотентность, события,
+результаты свойств и хеши скачанных артефактов. Вариант с объяснением использует
+детерминированный адаптер и проверяет сохранённые настройки; live LLM не вызывает.
+
+Точный объём реализации и оставшиеся зависимости:
+[SPRINT_4_BACKEND_STATUS.md](docs/SPRINT_4_BACKEND_STATUS.md).
 
 
 Активные прогоны проекта ограничены `PROJECT_MAX_ACTIVE_RUNS` (по умолчанию 3).
