@@ -374,6 +374,21 @@ class PropertyResult(Base):
     )
 
 
+class ModelAudit(Base):
+    __tablename__ = "model_audits"
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    verification_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("verifications.id", ondelete="CASCADE")
+    )
+    model_version_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("model_versions.id"))
+    requirement_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("requirements.id"))
+    build_index: Mapped[int] = mapped_column(Integer)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    __table_args__ = (
+        UniqueConstraint("verification_id", "build_index", name="uq_model_audits_run_build"),
+    )
+
+
 class LLMCallMetric(Base):
     __tablename__ = "llm_call_metrics"
     call_id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
