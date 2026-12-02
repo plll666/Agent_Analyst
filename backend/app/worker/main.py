@@ -108,6 +108,7 @@ from app.worker.repository import (
     load_run_context,
     save_artifact_rows,
     save_model_version,
+    save_property_result,
     save_result,
 )
 
@@ -288,6 +289,14 @@ async def _run_agent_iteration(
             await emit_stage(stage)
 
         outcome = await checker.check(model, prop, emit_stage=emit_core)
+        await save_property_result(
+            sessionmaker,
+            context,
+            active_check.build_index if active_check else 0,
+            prop.id,
+            prop.description,
+            outcome.result,
+        )
         nonlocal storage_failed
         try:
             stored_files = await asyncio.to_thread(
@@ -864,9 +873,11 @@ async def _check_model(
             error_detail=f"документ модели не прошёл валидацию: {invalid}",
         )
 
-    outcomes = [
-        await checker.check(model, prop, emit_stage=emit_stage) for prop in model.properties
-    ]
+    outcomes = []
+    for prop in model.properties:
+        outcome = await checker.check(model, prop, emit_stage=emit_stage)
+        await save_property_result(sessionmaker, run, 0, prop.id, prop.description, outcome.result)
+        outcomes.append(outcome)
     stored = await asyncio.to_thread(
         store.save_run,
         str(run.verification_id),

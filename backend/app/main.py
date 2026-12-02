@@ -16,6 +16,7 @@ from app.api import (
     process_graph,
     profile,
     projects,
+    property_results,
     requirement_imports,
 )
 from app.db import dispose_engine, open_database
@@ -87,6 +88,7 @@ install_exception_handlers(app)
 for router in (
     diagnostics.router,
     process_graph.router,
+    property_results.router,
     artifacts.router,
     members.router,
     auth.router,

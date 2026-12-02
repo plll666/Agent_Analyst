@@ -133,7 +133,7 @@ def _verification_out(record: VerificationRecord) -> dict[str, Any]:
                 "current_requirement_id": None,
             },
             "report_capabilities": {
-                "property_results": False,
+                "property_results": True,
                 "coverage_audit": False,
                 "llm_metrics": False,
             },

@@ -349,3 +349,26 @@ class WorkerState(Base):
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     capabilities: Mapped[dict[str, Any]] = mapped_column(JSONB)
+
+
+class PropertyResult(Base):
+    __tablename__ = "property_results"
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    verification_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("verifications.id", ondelete="CASCADE")
+    )
+    model_version_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("model_versions.id"))
+    build_index: Mapped[int] = mapped_column(Integer)
+    property_id: Mapped[str] = mapped_column(String(64))
+    description: Mapped[str | None] = mapped_column(Text)
+    result: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    explanation: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    __table_args__ = (
+        Index(
+            "ix_property_results_run_build_property",
+            "verification_id",
+            "build_index",
+            "property_id",
+        ),
+    )
