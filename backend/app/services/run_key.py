@@ -92,11 +92,16 @@ def analysis_config_snapshot(reasoning: bool | None) -> dict[str, Any]:
 
 
 def model_check_config_snapshot() -> dict[str, Any]:
-    """Настройки детерминированного ядра отдельной проверки модели."""
+    """Capture TLC and optional explanation settings before queue submission."""
+    if LLMSettings.from_env().is_configured:
+        snapshot = analysis_config_snapshot(None)
+        snapshot.update(kind="model_check", explanation_enabled=True)
+        return RunSnapshot.model_validate(snapshot).model_dump(mode="json", exclude_unset=True)
     return RunSnapshot.model_validate(
         {
             "schema_version": 2,
             "kind": "model_check",
+            "explanation_enabled": False,
             "model_schema": MODEL_SCHEMA_VERSION,
             "analysis_budget_seconds": get_settings().analysis_deadline_seconds,
             "engine": _engine_part(EngineSettings.from_env()),
