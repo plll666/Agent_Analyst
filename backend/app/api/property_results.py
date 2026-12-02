@@ -11,6 +11,7 @@ from app.auth import get_current_user
 from app.database.models import (
     Artifact,
     LLMCallMetric,
+    ModelAudit,
     ModelVersion,
     PropertyResult,
     User,
@@ -21,6 +22,36 @@ from app.errors import ApiError
 from app.services.access import require_project
 
 router = APIRouter(tags=["property-results"])
+
+
+@router.get("/projects/{project_id}/verifications/{verification_id}/audits")
+async def audits(
+    project_id: uuid.UUID,
+    verification_id: uuid.UUID,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    user: Annotated[User, Depends(get_current_user)],
+) -> dict[str, Any]:
+    """Return actual stored audits; an absent audit is never inferred as passed."""
+    await require_project(session, project_id, user.id)
+    run = await session.get(Verification, verification_id)
+    if run is None or run.project_id != project_id:
+        raise ApiError(404, "NOT_FOUND", "Прогон не найден в этом проекте")
+    rows = await session.scalars(
+        select(ModelAudit)
+        .where(ModelAudit.verification_id == verification_id)
+        .order_by(ModelAudit.build_index)
+    )
+    return {
+        "items": [
+            {
+                **row.payload,
+                "build_index": row.build_index,
+                "model_version_id": str(row.model_version_id),
+                "requirement_id": str(row.requirement_id),
+            }
+            for row in rows
+        ]
+    }
 
 
 @router.get("/projects/{project_id}/verifications/{verification_id}/property-results")
