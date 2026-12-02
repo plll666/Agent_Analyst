@@ -1,8 +1,4 @@
 """События этапов: форма Stage, репортер и наблюдаемость DAG-итерации.
-
-Контракт спринта 3 (§5.1) задаёт поля Stage и правило «один этап — один
-``stage_id``». Здесь проверяется и сама форма события, и то, что граф реально
-сообщает о сборке, воротах, проверке, объяснении и перестроениях.
 """
 
 from __future__ import annotations
@@ -337,3 +333,54 @@ def test_stage_serializes_to_contract_shape() -> None:
     assert payload["build_index"] == 0
     assert payload["attempt"] == 1
     assert payload["duration_ms"] == 12
+
+
+async def test_audit_stage_is_skipped_when_domain_lacks_audit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Пока Backend не добавил ``audit`` в domain.stages, этап пропускается без падения."""
+    from app.domain import stages as domain_stages
+
+    monkeypatch.setattr(
+        domain_stages,
+        "AGENT_STAGE_NAMES",
+        frozenset({"build", "gate", "check", "explain"}),
+    )
+    collector = Collector()
+    reporter = StageReporter(collector)
+
+    stage_id = await reporter.start("audit", build_index=0, message="аудит")
+    await reporter.finish(stage_id, state="SUCCEEDED", message="готово")
+
+    assert stage_id == ""
+    assert collector.events == []
+
+
+async def test_audit_stage_emits_when_domain_allows_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Когда Backend включает ``audit`` в domain.stages, граф эмитит полный цикл этапа."""
+    from app.domain import stages as domain_stages
+
+    monkeypatch.setattr(
+        domain_stages,
+        "AGENT_STAGE_NAMES",
+        frozenset({"build", "gate", "audit", "check", "explain"}),
+    )
+    collector = Collector()
+    client = FakeLLM(_cited_model(), *_explanation_batch())
+
+    iteration = await run_iteration(
+        client=client,
+        requirement_text=REQUIREMENT,
+        check_property=_violated,
+        limits=LIMITS,
+        emit_stage=collector,
+    )
+
+    assert iteration.status.value == "PROPERTY_VIOLATED"
+    audit_events = [event for event in _stages(collector.events) if event.name == "audit"]
+    assert [(ev.state.value, ev.build_index) for ev in audit_events] == [
+        ("RUNNING", 0),
+        ("SUCCEEDED", 0),
+    ]
