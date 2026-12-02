@@ -61,6 +61,7 @@ class RunSnapshot(SnapshotModel):
     agent_logic: str | None = None
     llm_max_input_chars: int | None = Field(default=None, gt=0)
     llm: LLMSnapshot | None = None
+    explanation_enabled: bool | None = None
     input: RunInput | None = None
 
     @model_validator(mode="after")

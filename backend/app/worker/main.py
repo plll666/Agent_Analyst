@@ -542,8 +542,14 @@ async def _check_and_save(ctx: dict[str, Any], identifier: uuid.UUID) -> str:
                 for key in ("compiler", "parser", "version", "binary_sha256")
             )
         )
+        explanation_compatible = (
+            not snapshot
+            or not snapshot.get("explanation_enabled")
+            or (executable_snapshot(snapshot) and LLMSettings.from_env().is_configured)
+        )
         if (
             not compatible
+            or not explanation_compatible
             or not await _engine_binary_available(EngineSettings.from_env())
             or snapshot is None
             or model_check_input_key(
@@ -591,19 +597,50 @@ async def _check_and_save(ctx: dict[str, Any], identifier: uuid.UUID) -> str:
     result = await _check_model(sessionmaker, checker, store, run, emit_core)
     diagnostic_bind(stage="explain", build_index="0")
     trace = CallTrace(
-        llm_config_id(LLMSettings.from_env()) if ctx.get(_LLM_KEY) else None,
+        snapshot.get("llm", {}).get("config_id")
+        if expected_key and snapshot
+        else llm_config_id(LLMSettings.from_env())
+        if ctx.get(_LLM_KEY)
+        else None,
         stored_run.reasoning_info,
     )
     marker = active_trace.set(trace)
     explanation_ctx = dict(ctx)
-    if ctx.get(_LLM_KEY) is not None and stored_run.deadline_at is not None:
+    owned_client = None
+    if expected_key:
+        # A keyed historical run must never silently use new worker defaults.
+        explanation_ctx[_LLM_KEY] = None
+        if (
+            snapshot
+            and snapshot.get("explanation_enabled")
+            and result.status == "PROPERTY_VIOLATED"
+        ):
+            saved = snapshot["llm"]
+            settings = replace(
+                LLMSettings.from_env(),
+                timeout_seconds=saved["timeout_seconds"],
+                max_attempts=snapshot["agent"]["explanation_attempts"],
+                structured_mode=saved["structured_mode"],
+                transport_retries=saved["transport_retries"],
+                transport_backoff_seconds=saved["transport_backoff_seconds"],
+                reasoning_effort=saved["configured_reasoning_effort"],
+                reasoning_supported=saved["reasoning_supported"],
+                max_output_tokens=saved.get("max_output_tokens"),
+                token_limit_parameter=saved.get("token_limit_parameter"),
+            )
+            owned_client = OpenAILLMClient(settings)
+            explanation_ctx[_LLM_KEY] = owned_client
+            explanation_ctx["explanation_attempts"] = settings.max_attempts
+    if explanation_ctx.get(_LLM_KEY) is not None and stored_run.deadline_at is not None:
         explanation_ctx[_LLM_KEY] = CapacityLLMClient(
-            ctx[_LLM_KEY], sessionmaker, stored_run.deadline_at
+            explanation_ctx[_LLM_KEY], sessionmaker, stored_run.deadline_at
         )
     try:
         result, explanation = await _explain(explanation_ctx, run, result)
     finally:
         try:
+            if owned_client is not None:
+                await owned_client.aclose()
             if trace.rows:
                 await save_llm_metrics(sessionmaker, run, trace.public_rows())
         finally:
@@ -961,7 +998,7 @@ async def _explain(
             requirement_text=run.requirement_text,
             model=model,
             result=result,
-            attempts=LLMSettings.from_env().max_attempts,
+            attempts=ctx.get("explanation_attempts", LLMSettings.from_env().max_attempts),
         )
     except (LLMError, ValidationError) as error:
         logger.warning("объяснение контрпримера не получено, остаётся шаблон: %s", error)
