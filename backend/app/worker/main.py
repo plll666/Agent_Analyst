@@ -51,6 +51,7 @@ from app.agent.stages import (
     REASON_GATE_REJECTED,
     REASON_MODEL_INTERPRETATION_ERROR,
 )
+from app.agent.telemetry import CallTrace, active_trace
 from app.config import get_settings
 from app.database.models import RunDelivery, Verification, VerificationEvent, WorkerState
 from app.database.session import create_engine_and_sessionmaker
@@ -87,6 +88,7 @@ from app.services.llm_capacity import CapacityLLMClient
 from app.services.run_key import (
     analysis_input_key,
     executable_snapshot,
+    llm_config_id,
     model_check_config_snapshot,
     model_check_input_key,
 )
@@ -107,6 +109,7 @@ from app.worker.repository import (
     load_analysis_context,
     load_run_context,
     save_artifact_rows,
+    save_llm_metrics,
     save_model_version,
     save_property_result,
     save_result,
@@ -338,6 +341,8 @@ async def _run_agent_iteration(
         """
         nonlocal active_check
         if isinstance(event, Stage):
+            if event.scope == "agent" and event.state == "RUNNING":
+                diagnostic_bind(stage=event.name, build_index=str(event.build_index or 0))
             diagnostic_event(
                 "stage.updated",
                 stage_id=event.stage_id,
@@ -421,6 +426,8 @@ async def _run_agent_iteration(
     )
     logger.info("прогон %s: профиль генерации %s", identifier, generation.fingerprint())
 
+    trace = CallTrace((snapshot or {}).get("llm", {}).get("config_id"), stored_run.reasoning_info)
+    trace_marker = active_trace.set(trace)
     try:
         iteration = await run_iteration(
             client=client,
@@ -433,8 +440,15 @@ async def _run_agent_iteration(
             generation=generation,
         )
     finally:
-        if owned_client is not None:
-            await owned_client.aclose()
+        try:
+            if owned_client is not None:
+                await owned_client.aclose()
+        finally:
+            try:
+                if trace.rows:
+                    await save_llm_metrics(sessionmaker, context, trace.public_rows())
+            finally:
+                active_trace.reset(trace_marker)
 
     if artifacts:
         await save_artifact_rows(sessionmaker, context, list(artifacts.values()))
@@ -575,7 +589,25 @@ async def _check_and_save(ctx: dict[str, Any], identifier: uuid.UUID) -> str:
             )
 
     result = await _check_model(sessionmaker, checker, store, run, emit_core)
-    result, explanation = await _explain(ctx, run, result)
+    diagnostic_bind(stage="explain", build_index="0")
+    trace = CallTrace(
+        llm_config_id(LLMSettings.from_env()) if ctx.get(_LLM_KEY) else None,
+        stored_run.reasoning_info,
+    )
+    marker = active_trace.set(trace)
+    explanation_ctx = dict(ctx)
+    if ctx.get(_LLM_KEY) is not None and stored_run.deadline_at is not None:
+        explanation_ctx[_LLM_KEY] = CapacityLLMClient(
+            ctx[_LLM_KEY], sessionmaker, stored_run.deadline_at
+        )
+    try:
+        result, explanation = await _explain(explanation_ctx, run, result)
+    finally:
+        try:
+            if trace.rows:
+                await save_llm_metrics(sessionmaker, run, trace.public_rows())
+        finally:
+            active_trace.reset(marker)
     try:
         await save_result(sessionmaker, run, result, explanation)
     except VerificationNotFoundError as missing:

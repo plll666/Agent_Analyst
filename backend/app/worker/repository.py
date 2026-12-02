@@ -415,3 +415,30 @@ async def save_property_result(
             )
             .on_conflict_do_nothing()
         )
+
+
+async def save_llm_metrics(
+    sessions: async_sessionmaker[AsyncSession], run: RunLike, rows: list[dict[str, Any]]
+) -> None:
+    """Persist actual attempt observations under the worker's fencing token."""
+    from datetime import datetime
+
+    from sqlalchemy.dialects.postgresql import insert
+
+    from app.database.models import LLMCallMetric
+
+    async with session_scope(sessions) as session:
+        for row in rows:
+            await session.execute(
+                insert(LLMCallMetric)
+                .values(
+                    call_id=uuid.UUID(row["call_id"]),
+                    verification_id=run.verification_id,
+                    build_index=row["build_index"],
+                    stage=row["stage"],
+                    attempt=row["attempt"],
+                    started_at=datetime.fromisoformat(row["started_at"]),
+                    payload=row,
+                )
+                .on_conflict_do_nothing()
+            )

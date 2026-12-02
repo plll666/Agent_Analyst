@@ -36,6 +36,7 @@ from instructor.core.exceptions import InstructorRetryException
 from pydantic import BaseModel
 
 from app.agent import tls
+from app.agent.telemetry import active_trace
 from app.services.diagnostics import (
     bind as diagnostic_bind,
 )
@@ -242,6 +243,15 @@ class OpenAILLMClient:
                 context=context,
                 reasoning=reasoning,
             )
+        except BaseException as error:
+            if trace := active_trace.get():
+                trace.failed(
+                    "CALL_CANCELLED"
+                    if isinstance(error, asyncio.CancelledError)
+                    else "CALL_FAILED",
+                    cancelled=isinstance(error, asyncio.CancelledError),
+                )
+            raise
         finally:
             diagnostic_context.reset(marker)
 
@@ -458,11 +468,15 @@ def _log_call(model: str, prompt_version: str, started: float, completion: Any) 
 def _wire_started(*_args: Any, **kwargs: Any) -> None:
     """A fresh ID is allocated for each real provider attempt, including retries."""
     diagnostic_bind(call_id=str(uuid.uuid4()))
+    if trace := active_trace.get():
+        trace.started(kwargs)
     diagnostic_event("llm.started", dependency="llm", model=kwargs.get("model"))
 
 
 def _wire_response(completion: Any) -> None:
     """Log only provider-supplied counters; missing usage remains null."""
+    if trace := active_trace.get():
+        trace.response(completion)
     usage = getattr(completion, "usage", None)
     details = getattr(usage, "completion_tokens_details", None)
     diagnostic_event(
@@ -477,9 +491,13 @@ def _wire_response(completion: Any) -> None:
 
 def _wire_failed(error: Exception, **_kwargs: Any) -> None:
     """Never copy provider exception text or authentication headers into logs."""
+    if trace := active_trace.get():
+        trace.failed("PROVIDER_ERROR")
     diagnostic_failure("llm.failed", error)
 
 
 def _wire_invalid(error: Exception, **_kwargs: Any) -> None:
     """Link validation failures and subsequent retries to the actual call ID."""
+    if trace := active_trace.get():
+        trace.failed("RESPONSE_INVALID")
     diagnostic_failure("llm.invalid_response", error)
