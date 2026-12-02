@@ -372,3 +372,17 @@ class PropertyResult(Base):
             "property_id",
         ),
     )
+
+
+class LLMCallMetric(Base):
+    __tablename__ = "llm_call_metrics"
+    call_id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    verification_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("verifications.id", ondelete="CASCADE")
+    )
+    build_index: Mapped[int] = mapped_column(Integer)
+    stage: Mapped[str] = mapped_column(String(16))
+    attempt: Mapped[int] = mapped_column(Integer)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    __table_args__ = (Index("ix_llm_metrics_run_started", "verification_id", "started_at"),)

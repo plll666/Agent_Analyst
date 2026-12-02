@@ -135,7 +135,7 @@ def _verification_out(record: VerificationRecord) -> dict[str, Any]:
             "report_capabilities": {
                 "property_results": True,
                 "coverage_audit": False,
-                "llm_metrics": False,
+                "llm_metrics": True,
             },
             "created_at": record.created_at.isoformat(),
             "execution_status": record.execution_status,

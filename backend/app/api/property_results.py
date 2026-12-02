@@ -8,7 +8,14 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import get_current_user
-from app.database.models import Artifact, ModelVersion, PropertyResult, User, Verification
+from app.database.models import (
+    Artifact,
+    LLMCallMetric,
+    ModelVersion,
+    PropertyResult,
+    User,
+    Verification,
+)
 from app.db import get_session
 from app.errors import ApiError
 from app.services.access import require_project
@@ -72,3 +79,23 @@ async def property_results(
             }
         )
     return {"items": items}
+
+
+@router.get("/projects/{project_id}/verifications/{verification_id}/llm-metrics")
+async def llm_metrics(
+    project_id: uuid.UUID,
+    verification_id: uuid.UUID,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    user: Annotated[User, Depends(get_current_user)],
+) -> dict[str, Any]:
+    """Return safe real-call observations; absent usage stays null."""
+    await require_project(session, project_id, user.id)
+    run = await session.get(Verification, verification_id)
+    if run is None or run.project_id != project_id:
+        raise ApiError(404, "NOT_FOUND", "Прогон не найден в этом проекте")
+    rows = await session.scalars(
+        select(LLMCallMetric)
+        .where(LLMCallMetric.verification_id == verification_id)
+        .order_by(LLMCallMetric.started_at, LLMCallMetric.call_id)
+    )
+    return {"items": [row.payload for row in rows]}
