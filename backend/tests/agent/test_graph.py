@@ -9,11 +9,33 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Any
 
+import pytest
+
+from app.agent.errors import ReasoningUnsupportedError
+from app.agent.generation import (
+    ConfigurationUnavailableError,
+    build_run_config_snapshot,
+    current_versions,
+)
 from app.agent.graph import CycleLimits, compiled_graph, graph_mermaid, run_iteration
+from app.agent.reasoning import (
+    ReasoningCapabilityState,
+    ReasoningConfirmation,
+    ReasoningEffectiveMode,
+)
+from app.agent.stages import REASON_REASONING_UNSUPPORTED, AgentEvent
 from app.domain.behavioral_model import BehavioralModel, Property
 from app.domain.decision import AnalysisDecision
 from app.domain.verification import VerificationResult, VerificationStatus
-from tests.agent.support import FailingLLM, FakeLLM, explanation_payload, to_wire_model
+from tests.agent.support import (
+    FailingLLM,
+    FakeLLM,
+    audit_passed_payload,
+    audit_rejected_payload,
+    explanation_payload,
+    settings,
+    to_wire_model,
+)
 from tests.domain.case_examples import CASE_RESULT_VIOLATED
 
 REQUIREMENT = (
@@ -25,14 +47,17 @@ LIMITS = CycleLimits(build_attempts=1, max_rebuilds=2, explanation_attempts=1)
 STEPS = {
     "build_0",
     "gate_0",
+    "audit_0",
     "check_0",
     "explain_0",
     "build_1",
     "gate_1",
+    "audit_1",
     "check_1",
     "explain_1",
     "build_2",
     "gate_2",
+    "audit_2",
     "check_2",
     "explain_2",
     "finish",
@@ -47,7 +72,7 @@ def _cited_model() -> dict[str, Any]:
             {
                 "name": "status",
                 "type": "enum",
-                "values": ["Created", "Approved", "Cancelled", "Executed"],
+                "values": ["Created", "Approved"],
                 "source_reference": QUOTE,
             },
             {"name": "approved", "type": "boolean", "source_reference": QUOTE},
@@ -131,16 +156,23 @@ def test_cycle_is_a_dag() -> None:
 
     assert nodes >= STEPS
     assert _is_acyclic(nodes, edges)
-    # Перестройка идёт только вперёд: gate_0 → build_1 → ... → explain_2.
+    # Перестройка идёт только вперёд: build_0 -> gate_0 -> audit_0 -> check_0 -> explain_0.
+    assert ("build_0", "gate_0") in edges
+    assert ("gate_0", "audit_0") in edges
+    assert ("audit_0", "check_0") in edges
     assert ("gate_0", "build_1") in edges
+    assert ("audit_0", "build_1") in edges
     assert ("gate_1", "build_2") in edges
+    assert ("audit_1", "build_2") in edges
     assert ("explain_0", "build_1") in edges
     assert ("explain_1", "build_2") in edges
     assert ("check_0", "explain_0") in edges
     # Последняя ступень уже не может отправить модель на новую сборку.
     assert ("gate_2", "build_3") not in edges
+    assert ("audit_2", "build_3") not in edges
     assert ("explain_2", "build_3") not in edges
     assert ("gate_2", "fail") in edges
+    assert ("audit_2", "fail") in edges
     assert ("explain_2", "finish") in edges
 
 
@@ -150,11 +182,14 @@ def test_graph_shape_follows_the_rebuild_limit() -> None:
     nodes = {node for edge in edges for node in edge}
 
     assert "build_0" in nodes
+    assert "audit_0" in nodes
     assert "build_1" not in nodes
     assert "check_0" in nodes
     assert "explain_0" in nodes
     assert ("gate_0", "fail") in edges
-    assert ("gate_0", "check_0") in edges
+    assert ("gate_0", "audit_0") in edges
+    assert ("audit_0", "check_0") in edges
+    assert ("audit_0", "fail") in edges
     assert ("explain_0", "finish") in edges
 
 
@@ -163,6 +198,7 @@ def test_mermaid_keeps_the_same_steps() -> None:
     schema = graph_mermaid(2)
 
     assert "build_0" in schema
+    assert "audit_0" in schema
     assert "check_0" in schema
     assert "explain_0" in schema
     assert "gate_2" in schema
@@ -334,3 +370,179 @@ async def test_unavailable_provider_stops_before_the_gate() -> None:
     assert iteration.gate_problems
     assert iteration.result is not None
     assert iteration.result.error_detail
+
+
+async def test_audit_rejection_rebuilds_with_findings_feedback() -> None:
+    """Замечания аудитора (``REJECTED``) уходят в перестройку перед проверкой движком."""
+    cancel_quote = "Пользователь может отменить заявку до исполнения."
+    client = FakeLLM(
+        to_wire_model(_cited_model()),
+        audit_rejected_payload(
+            cancel_quote,
+            "В модели отсутствует переход Cancel.",
+            kind="UNCOVERED_RULE",
+        ),
+        to_wire_model(_cited_model()),
+        audit_passed_payload(quote=QUOTE, transition_names=["Approve"], property_ids=["P1"]),
+        explanation_payload(),
+        strict_audit=True,
+    )
+
+    iteration = await run_iteration(
+        client=client,
+        requirement_text=REQUIREMENT,
+        check_property=_violated,
+        limits=LIMITS,
+    )
+
+    assert iteration.status is VerificationStatus.PROPERTY_VIOLATED
+    assert iteration.rebuilds == 1
+    assert [r.status for r in iteration.audit_reports] == ["REJECTED", "PASSED"]
+    rebuild = client.calls[2]
+    assert rebuild["prompt_version"].startswith("modeling")
+    assert "В модели отсутствует переход Cancel." in rebuild["user"]
+
+
+async def test_repeated_audit_rejection_stops_without_rebuilding_again() -> None:
+    """Повторные одинаковые замечания аудитора останавливают граф вместо цикла."""
+    rejected = audit_rejected_payload(
+        "Пользователь может отменить заявку до исполнения.",
+        "Правило отмены всё ещё не отражено.",
+    )
+    client = FakeLLM(
+        to_wire_model(_cited_model()),
+        rejected,
+        to_wire_model(_cited_model()),
+        rejected,
+        strict_audit=True,
+    )
+
+    iteration = await run_iteration(
+        client=client,
+        requirement_text=REQUIREMENT,
+        check_property=_violated,
+        limits=LIMITS,
+    )
+
+    assert iteration.status is VerificationStatus.AGENT_ERROR
+    assert iteration.decision is AnalysisDecision.STOP
+    assert iteration.rebuilds == 1
+    assert [r.status for r in iteration.audit_reports] == ["REJECTED", "REJECTED"]
+
+
+async def test_audit_rejection_without_rebuild_budget_ends_in_agent_error() -> None:
+    """При исчерпании ``max_rebuilds`` отказ аудитора фиксируется в ``AGENT_ERROR``."""
+    client = FakeLLM(
+        to_wire_model(_cited_model()),
+        audit_rejected_payload(
+            "Пользователь может отменить заявку до исполнения.",
+            "Переход отмены отсутствует.",
+        ),
+        strict_audit=True,
+    )
+
+    iteration = await run_iteration(
+        client=client,
+        requirement_text=REQUIREMENT,
+        check_property=_violated,
+        limits=CycleLimits(build_attempts=1, max_rebuilds=0, explanation_attempts=1),
+    )
+
+    assert iteration.status is VerificationStatus.AGENT_ERROR
+    assert iteration.rebuilds == 0
+    assert len(iteration.audit_reports) == 1
+    assert iteration.audit_reports[0].status == "REJECTED"
+
+
+async def test_audit_llm_error_records_error_report() -> None:
+    """Недопустимый ответ аудитора сохраняет отчёт со статусом ``ERROR``."""
+    client = FakeLLM(
+        to_wire_model(_cited_model()),
+        {"status": "PASSED", "coverage": [], "findings": [{"kind": "UNCOVERED_RULE"}]},
+        strict_audit=True,
+    )
+
+    iteration = await run_iteration(
+        client=client,
+        requirement_text=REQUIREMENT,
+        check_property=_violated,
+        limits=CycleLimits(build_attempts=1, max_rebuilds=0, audit_attempts=1),
+    )
+
+    assert iteration.status is VerificationStatus.AGENT_ERROR
+    assert len(iteration.audit_reports) == 1
+    assert iteration.audit_reports[0].status == "ERROR"
+    assert iteration.audit_reports[0].error_detail
+
+
+async def test_iteration_collects_reasoning_info_without_mutating_plan() -> None:
+    """Итог итерации отражает ``requested``, ``effective_mode`` и ``confirmation`` (§6.2)."""
+    client = FakeLLM(to_wire_model(_cited_model()), explanation_payload())
+
+    iteration = await run_iteration(
+        client=client,
+        requirement_text=REQUIREMENT,
+        check_property=_violated,
+        limits=LIMITS,
+        reasoning=False,
+    )
+
+    assert iteration.reasoning_info is not None
+    assert iteration.reasoning_info.requested is False
+    assert iteration.reasoning_info.effective_mode is ReasoningEffectiveMode.OFF
+    assert iteration.reasoning_info.capability_state is ReasoningCapabilityState.UNKNOWN
+    assert iteration.reasoning_info.confirmation is ReasoningConfirmation.NOT_APPLICABLE
+
+
+async def test_run_iteration_rejects_incompatible_run_snapshot() -> None:
+    """Несовместимый ``RunConfigSnapshot`` падает до первого обращения к LLM."""
+    client = FakeLLM()
+    stale_versions = current_versions().model_copy(update={"agent_logic": "legacy-0"})
+    snapshot = build_run_config_snapshot(settings(), versions=stale_versions)
+
+    with pytest.raises(ConfigurationUnavailableError):
+        await run_iteration(
+            client=client,
+            requirement_text=REQUIREMENT,
+            check_property=_violated,
+            run_snapshot=snapshot,
+        )
+
+    assert client.calls == []
+
+
+async def test_reasoning_unsupported_error_stops_iteration() -> None:
+    """Отказ провайдера на параметр рассуждений завершает прогон явным кодом."""
+
+    class RejectingReasoningLLM(FakeLLM):
+        async def parse(
+            self,
+            response_model: type[Any],
+            *,
+            system: str,
+            user: str,
+            prompt_version: str,
+            attempts: int,
+            context: Any = None,
+            reasoning: bool | None = None,
+            reasoning_plan: Any = None,
+        ) -> Any:
+            _ = (response_model, system, user, prompt_version, attempts, context, reasoning)
+            _ = reasoning_plan
+            raise ReasoningUnsupportedError("unknown parameter reasoning_effort")
+
+    events: list[AgentEvent] = []
+
+    async def emit(event: AgentEvent) -> None:
+        events.append(event)
+
+    iteration = await run_iteration(
+        client=RejectingReasoningLLM(),
+        requirement_text=REQUIREMENT,
+        check_property=_violated,
+        emit_stage=emit,
+        reasoning=True,
+    )
+
+    assert iteration.status is VerificationStatus.AGENT_ERROR
+    assert any(getattr(ev, "reason_code", None) == REASON_REASONING_UNSUPPORTED for ev in events)

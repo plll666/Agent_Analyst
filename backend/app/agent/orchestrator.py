@@ -1,61 +1,136 @@
-"""Цикл агента: от текста требования к результату проверки.
-
-Итерация описана явным ациклическим графом в :mod:`app.agent.graph`:
-
-1. ``build_0`` — модель строится по тексту требования.
-2. ``gate_0`` — ворота проверяют, что каждое правило подкреплено цитатой. Не
-   прошла — управление уходит в ``build_1`` со списком замечаний; таких пар
-   ровно столько, сколько разрешено лимитом перестроений.
-3. ``check`` — свойства проверяет детерминированный движок.
-4. ``explain`` — нарушение разбирается на языке требований.
-5. ``finish`` / ``fail`` — честный итог: спросить пользователя, остановиться
-   или признать ``AGENT_ERROR``.
-
-Модуль оставлен точкой входа, чтобы вызывающая сторона не зависела от того,
-чем именно собран граф. Раньше здесь был императивный цикл; публичный интерфейс
-не изменился.
-"""
+"""Цикл агента: от текста требования к результату проверки."""
 
 from __future__ import annotations
 
-from app.agent.generation import GenerationProfile, generation_profile
+from app.agent.auditor import AuditReport, audit_model
+from app.agent.budget import (
+    AnalysisBudget,
+    AnalysisBudgetExceededError,
+    AnalysisCancelledError,
+)
+from app.agent.errors import ReasoningUnsupportedError
+from app.agent.fix_proposals import (
+    FixNotApplicableError,
+    FixProposalDraft,
+    FixValidationOutcome,
+    FixValidationResult,
+    IntentReview,
+    InvalidEditError,
+    TextEdit,
+    apply_text_edits,
+    fix_proposal_input_key,
+    generate_fix_proposal,
+    resolve_wire_edits,
+    review_fix_intent,
+    validate_fix_proposal,
+)
+from app.agent.generation import (
+    ConfigurationUnavailableError,
+    GenerationProfile,
+    RunConfigSnapshot,
+    generation_profile,
+)
 from app.agent.graph import (
+    AGENT_LOGIC_VERSION,
     ENGINE_WHEN_AGENT_FAILED,
     CheckProperty,
     CycleLimits,
     CycleState,
     Iteration,
     ModelHandler,
+    PropertyCheckRecord,
     compiled_graph,
     graph_mermaid,
     run_iteration,
 )
+from app.agent.metrics import LLMCallMetric
+from app.agent.process_map import (
+    ProcessMapExplanation,
+    TraceModelMismatchError,
+    TraceStepAnnotation,
+    TransitionExplanation,
+    explain_process_map,
+)
+from app.agent.reasoning import ReasoningInfo, ReasoningPlan, resolve_reasoning_plan
 from app.agent.stages import (
+    REASON_ANALYSIS_BUDGET_EXCEEDED,
+    REASON_AUDIT_ERROR,
+    REASON_AUDIT_REJECTED,
+    REASON_BUSINESS_DECISION_REQUIRED,
+    REASON_CONFIGURATION_UNAVAILABLE,
+    REASON_FIX_NOT_APPLICABLE,
+    REASON_INVALID_JSON,
+    REASON_RATE_LIMIT,
+    REASON_REASONING_UNSUPPORTED,
     AgentEvent,
     AgentRebuild,
     Stage,
     StageEmitter,
     StageReporter,
 )
+from app.agent.versions import AlgorithmVersions, current_versions
 from app.domain.stages import StageScope, StageState
 
 __all__ = [
+    "AGENT_LOGIC_VERSION",
     "ENGINE_WHEN_AGENT_FAILED",
+    "REASON_ANALYSIS_BUDGET_EXCEEDED",
+    "REASON_AUDIT_ERROR",
+    "REASON_AUDIT_REJECTED",
+    "REASON_BUSINESS_DECISION_REQUIRED",
+    "REASON_CONFIGURATION_UNAVAILABLE",
+    "REASON_FIX_NOT_APPLICABLE",
+    "REASON_INVALID_JSON",
+    "REASON_RATE_LIMIT",
+    "REASON_REASONING_UNSUPPORTED",
     "AgentEvent",
     "AgentRebuild",
+    "AlgorithmVersions",
+    "AnalysisBudget",
+    "AnalysisBudgetExceededError",
+    "AnalysisCancelledError",
+    "AuditReport",
     "CheckProperty",
+    "ConfigurationUnavailableError",
     "CycleLimits",
     "CycleState",
+    "FixNotApplicableError",
+    "FixProposalDraft",
+    "FixValidationOutcome",
+    "FixValidationResult",
     "GenerationProfile",
+    "IntentReview",
+    "InvalidEditError",
     "Iteration",
+    "LLMCallMetric",
     "ModelHandler",
+    "ProcessMapExplanation",
+    "PropertyCheckRecord",
+    "ReasoningInfo",
+    "ReasoningPlan",
+    "ReasoningUnsupportedError",
+    "RunConfigSnapshot",
     "Stage",
     "StageEmitter",
     "StageReporter",
     "StageScope",
     "StageState",
+    "TextEdit",
+    "TraceModelMismatchError",
+    "TraceStepAnnotation",
+    "TransitionExplanation",
+    "apply_text_edits",
+    "audit_model",
     "compiled_graph",
+    "current_versions",
+    "explain_process_map",
+    "fix_proposal_input_key",
+    "generate_fix_proposal",
     "generation_profile",
     "graph_mermaid",
+    "resolve_reasoning_plan",
+    "resolve_wire_edits",
+    "review_fix_intent",
     "run_iteration",
+    "validate_fix_proposal",
 ]

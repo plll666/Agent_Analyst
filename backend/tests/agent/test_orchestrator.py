@@ -1,4 +1,4 @@
-"""Цикл агента: модель, ворота, движок, объяснение и решение."""
+"""Цикл агента: модель, ворота, аудит, движок, объяснение и решение."""
 
 from typing import Any
 
@@ -10,7 +10,13 @@ from app.domain.verification import (
     VerificationResult,
     VerificationStatus,
 )
-from tests.agent.support import FailingLLM, FakeLLM, explanation_payload, to_wire_model
+from tests.agent.support import (
+    FailingLLM,
+    FakeLLM,
+    audit_passed_payload,
+    explanation_payload,
+    to_wire_model,
+)
 from tests.domain.case_examples import CASE_RESULT_VIOLATED
 
 REQUIREMENT = (
@@ -29,7 +35,7 @@ def _cited_model() -> dict[str, Any]:
             {
                 "name": "status",
                 "type": "enum",
-                "values": ["Created", "Approved", "Cancelled", "Executed"],
+                "values": ["Created", "Approved"],
                 "source_reference": QUOTE,
             },
             {"name": "approved", "type": "boolean", "source_reference": QUOTE},
@@ -95,7 +101,12 @@ async def _iterate(client: Any, check_property: Any = _violated) -> Iteration:
 
 async def test_violation_ends_with_a_question_for_the_user() -> None:
     """Нарушение — единственный повод спросить: пользователю есть что уточнять."""
-    client = FakeLLM(to_wire_model(_cited_model()), explanation_payload())
+    client = FakeLLM(
+        to_wire_model(_cited_model()),
+        audit_passed_payload(quote=QUOTE, transition_names=["Approve"], property_ids=["P1"]),
+        explanation_payload(),
+        strict_audit=True,
+    )
 
     iteration = await _iterate(client)
 
@@ -106,6 +117,8 @@ async def test_violation_ends_with_a_question_for_the_user() -> None:
     assert iteration.explanation.root_cause is RootCause.REQUIREMENT_ERROR
     assert iteration.result is not None
     assert iteration.result.related_requirements
+    assert len(iteration.audit_reports) == 1
+    assert iteration.audit_reports[0].status == "PASSED"
 
 
 async def test_holds_stops_without_asking_the_model_for_an_explanation() -> None:
@@ -119,6 +132,7 @@ async def test_holds_stops_without_asking_the_model_for_an_explanation() -> None
     assert iteration.explanation.hypothesis is None
     assert iteration.explanation.question is None
     assert len(client.calls) == 1
+    assert len(client.auto_audit_calls) == 1
 
 
 async def test_gate_rejection_rebuilds_the_model() -> None:
