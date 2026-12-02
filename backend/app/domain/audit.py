@@ -13,8 +13,8 @@ class AuditValue(BaseModel):
 
 class AuditQuote(AuditValue):
     quote: str = Field(min_length=1)
-    start: int | None = Field(default=None, ge=0)
-    end: int | None = Field(default=None, ge=0)
+    start: int | None = Field(default=None, ge=0, strict=True)
+    end: int | None = Field(default=None, ge=0, strict=True)
 
     @model_validator(mode="after")
     def paired_offsets(self) -> "AuditQuote":
@@ -61,6 +61,7 @@ class AuditReport(AuditValue):
             if item.start is not None and (
                 item.end is None
                 or item.end <= item.start
+                or item.end > len(source)
                 or source[item.start : item.end] != item.quote
             ):
                 raise ValueError("Audit quote does not match its code point offsets")

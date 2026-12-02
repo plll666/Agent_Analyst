@@ -113,3 +113,8 @@ def test_audit_rejects_invalid_offsets_and_cross_build_references():
         }
     )
     assert report.checked(source, model).coverage[0].start == 2
+    overflow = report.model_copy(
+        update={"coverage": (report.coverage[0].model_copy(update={"end": 999}),)}
+    )
+    with pytest.raises(ValueError, match="offsets"):
+        overflow.checked(source, model)
