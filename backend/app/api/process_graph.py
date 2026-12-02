@@ -7,10 +7,11 @@ from functools import lru_cache
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import get_current_user
-from app.database.models import ModelVersion, User, Verification
+from app.database.models import ModelVersion, PropertyResult, User, Verification
 from app.db import get_session
 from app.domain.behavioral_model import BehavioralModel
 from app.domain.process_graph import GRAPH_VERSION, counterexample_graph, reachable_graph
@@ -72,22 +73,40 @@ async def get_trace_graph(
     run = await session.get(Verification, verification_id)
     if run is None or run.project_id != project_id:
         raise ApiError(404, "NOT_FOUND", "Прогон не найден в этом проекте")
+    selected = None
     if property_result_id is not None:
-        raise ApiError(404, "NOT_FOUND", "Результат свойства не найден в этом прогоне")
+        selected = await session.get(PropertyResult, property_result_id)
+        if selected is None or selected.verification_id != verification_id:
+            raise ApiError(404, "NOT_FOUND", "Результат свойства не найден в этом прогоне")
+    else:
+        candidates = list(
+            await session.scalars(
+                select(PropertyResult)
+                .where(PropertyResult.verification_id == verification_id)
+                .limit(2)
+            )
+        )
+        if len(candidates) > 1:
+            raise ApiError(
+                422, "VALIDATION_ERROR", "Для нескольких свойств требуется property_result_id"
+            )
+        selected = candidates[0] if candidates else None
+    model_id = selected.model_version_id if selected else run.model_version_id
+    trace = selected.result.get("counterexample") if selected else run.counterexample
     identity = {
-        "model_version_id": str(run.model_version_id) if run.model_version_id else None,
-        "property_id": run.property_id,
+        "model_version_id": str(model_id) if model_id else None,
+        "property_id": selected.property_id if selected else run.property_id,
     }
-    if run.counterexample is None:
+    if trace is None:
         return {**identity, "nodes": [], "edges": [], "trace_steps": []}
-    model = await session.get(ModelVersion, run.model_version_id) if run.model_version_id else None
+    model = await session.get(ModelVersion, model_id) if model_id else None
     if model is None or model.project_id != project_id:
         raise ApiError(409, "TRACE_MODEL_MISMATCH", "Связь трассы с моделью недоступна")
     try:
         graph = await asyncio.to_thread(
             counterexample_graph,
             BehavioralModel.model_validate(model.document),
-            Counterexample.model_validate(run.counterexample),
+            Counterexample.model_validate(trace),
         )
     except ValueError as error:
         raise ApiError(

@@ -380,3 +380,38 @@ def _jsonable(value: Any) -> Any:
     if value is None:
         return None
     return value.model_dump(mode="json")
+
+
+async def save_property_result(
+    sessions: async_sessionmaker[AsyncSession],
+    run: RunLike,
+    build_index: int,
+    property_id: str,
+    description: str | None,
+    result: VerificationResult,
+) -> None:
+    """Publish a property result only under the current worker lease and exact model ID."""
+    from sqlalchemy.dialects.postgresql import insert
+
+    from app.database.models import PropertyResult
+
+    if run.model_version_id is None:
+        raise ValueError("Property result requires the checked model identity")
+    identifier = uuid.uuid5(
+        run.verification_id, f"{run.model_version_id}/{build_index}/{property_id}"
+    )
+    async with session_scope(sessions) as session:
+        await session.execute(
+            insert(PropertyResult)
+            .values(
+                id=identifier,
+                verification_id=run.verification_id,
+                model_version_id=run.model_version_id,
+                build_index=build_index,
+                property_id=property_id,
+                description=description,
+                result=result.model_dump(mode="json"),
+                explanation=None,
+            )
+            .on_conflict_do_nothing()
+        )
