@@ -8,6 +8,9 @@ from fastapi.exceptions import RequestValidationError, ResponseValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from app.services.diagnostics import context as diagnostic_context
+from app.services.diagnostics import failure
+
 logger = logging.getLogger(__name__)
 
 UNAUTHENTICATED = "UNAUTHENTICATED"
@@ -57,15 +60,18 @@ class ApiError(Exception):
 
     def payload(self) -> dict[str, Any]:
         detail: dict[str, Any] = {"code": self.code, "message": self.message}
+        if request_id := diagnostic_context.get().get("request_id"):
+            detail["request_id"] = request_id
         if self.context is not None:
             detail["context"] = self.context
         return {"detail": detail}
 
 
 def _envelope(status_code: int, code: str, message: str) -> JSONResponse:
-    return JSONResponse(
-        status_code=status_code, content={"detail": {"code": code, "message": message}}
-    )
+    detail: dict[str, Any] = {"code": code, "message": message}
+    if request_id := diagnostic_context.get().get("request_id"):
+        detail["request_id"] = request_id
+    return JSONResponse(status_code=status_code, content={"detail": detail})
 
 
 def install_exception_handlers(app: FastAPI) -> None:
@@ -92,11 +98,7 @@ def install_exception_handlers(app: FastAPI) -> None:
         _request: Request, exc: ResponseValidationError
     ) -> JSONResponse:
         """Ответ не сошёлся с ``response_model`` — это баг сервера."""
-        logger.error(
-            "Ответ не соответствует response_model на %s: %s",
-            _request.url.path,
-            exc.errors(),
-        )
+        failure("http.invalid_response", exc)
         return _envelope(
             status.HTTP_500_INTERNAL_SERVER_ERROR,
             INTERNAL_ERROR,
@@ -106,7 +108,7 @@ def install_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(Exception)
     async def _on_unexpected(_request: Request, exc: Exception) -> JSONResponse:
         """Конверт держится на любой ошибке."""
-        logger.exception("Необработанная ошибка на %s", _request.url.path)
+        failure("http.unexpected_failure", exc)
         return _envelope(
             status.HTTP_500_INTERNAL_SERVER_ERROR,
             INTERNAL_ERROR,

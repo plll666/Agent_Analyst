@@ -3,6 +3,7 @@ name: agent-analyst
 x-backend-env: &backend-env
   DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-agent_analyst}:${POSTGRES_PASSWORD:-agent_analyst}@postgres:5432/${POSTGRES_DB:-agent_analyst}
   REDIS_URL: redis://redis:6379/0
+  DIAGNOSTICS_TOKEN: ${DIAGNOSTICS_TOKEN:-}
   SECRET_KEY: ${SECRET_KEY:-dev-secret-key-change-me-32-bytes}
   ACCESS_TOKEN_TTL_MINUTES: ${ACCESS_TOKEN_TTL_MINUTES:-60}
   COOKIE_SECURE: ${COOKIE_SECURE:-false}

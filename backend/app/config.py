@@ -30,6 +30,7 @@ class Settings(BaseSettings):
     pdf_max_pages: int = 200
     pdf_timeout_seconds: int = 30
     import_storage_dir: str = "data/requirement-imports"
+    diagnostics_token: str | None = None
     project_max_active_runs: int = 3
     analysis_deadline_seconds: int = 900
     llm_max_concurrency: int = 4

@@ -340,3 +340,49 @@ async def test_explicit_output_token_limit_is_sent() -> None:
         assert captured[0]["max_tokens"] == 123
     finally:
         await client.aclose()
+
+
+async def test_each_provider_retry_has_safe_correlated_call_id(caplog) -> None:
+    import uuid
+
+    from app.services.diagnostics import context as diagnostic_context
+
+    sent = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return _completion("invalid-json" if len(sent) == 1 else '{"value": 42}')
+
+    client = _client(handler)
+    run_id = str(uuid.uuid4())
+    marker = diagnostic_context.set({"verification_id": run_id, "request_id": str(uuid.uuid4())})
+    try:
+        with caplog.at_level(logging.INFO, logger="app.diagnostics"):
+            answer = await client.parse(
+                Answer,
+                system="private-system-marker",
+                user="private-text-marker",
+                prompt_version="fixture-version",
+                attempts=2,
+            )
+        assert answer.value == 42
+        records = [
+            json.loads(record.message)
+            for record in caplog.records
+            if record.name == "app.diagnostics"
+        ]
+        started = [record for record in records if record["event"] == "llm.started"]
+        assert len(started) == len(sent) == 2
+        assert len({record["call_id"] for record in started}) == 2
+        assert all(record["verification_id"] == run_id for record in records)
+        assert all(record["prompt_version"] == "fixture-version" for record in records)
+        assert any(
+            record["event"] == "llm.invalid_response" and record["call_id"] == started[0]["call_id"]
+            for record in records
+        )
+        serialized = json.dumps(records)
+        assert "private-system-marker" not in serialized and "private-text-marker" not in serialized
+        assert "call_id" not in diagnostic_context.get()
+    finally:
+        diagnostic_context.reset(marker)
+        await client.aclose()
