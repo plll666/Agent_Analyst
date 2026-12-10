@@ -165,7 +165,9 @@ async def detect_reasoning(
             return capability
 
     own_client = client is None
-    http = client or httpx.AsyncClient(timeout=min(10.0, settings.timeout_seconds), verify=tls.client_context())
+    http = client or httpx.AsyncClient(
+        timeout=min(10.0, settings.timeout_seconds), verify=tls.client_context()
+    )
     checked_at = datetime.now(UTC)
     try:
         capability = await _probe(http, settings, cfg_id, checked_at)
@@ -278,11 +280,11 @@ async def _probe(
         )
     if not with_reasoning.observed_reasoning:
         return ReasoningCapability(
-            False,
+            None,
             always_on=False,
             source="probe",
-            detail="модель не возвращает рассуждений",
-            state=ReasoningCapabilityState.UNSUPPORTED,
+            detail="Провайдер не подтвердил поддержку рассуждений",
+            state=ReasoningCapabilityState.UNKNOWN,
             config_id=config_id,
             checked_at=checked_at,
         )

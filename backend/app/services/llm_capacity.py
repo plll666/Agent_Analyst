@@ -12,6 +12,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agent.llm import LLMClient, LLMError, ModelT
+from app.agent.reasoning import ReasoningPlan
 from app.config import get_settings
 from app.database.models import LLMSlot
 from app.database.session import session_scope
@@ -80,6 +81,7 @@ class CapacityLLMClient:
         attempts: int,
         context: Mapping[str, Any] | None = None,
         reasoning: bool | None = None,
+        reasoning_plan: ReasoningPlan | None = None,
     ) -> ModelT:
         """Cancellation propagates to the provider task and releases deployment capacity."""
         slot_id, token = await acquire_slot(self.sessions, self.deadline)
@@ -92,6 +94,7 @@ class CapacityLLMClient:
                 attempts=attempts,
                 context=context,
                 reasoning=reasoning,
+                **({"reasoning_plan": reasoning_plan} if reasoning_plan is not None else {}),
             )
         )
         try:
