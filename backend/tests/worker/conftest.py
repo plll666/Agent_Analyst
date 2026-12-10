@@ -6,14 +6,15 @@
 """
 
 from collections.abc import AsyncIterator
+import os
 from pathlib import Path
 from typing import Any
 
 import pytest
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.database.models import ModelVersion, Project, User, Verification
-from app.database.session import create_engine_and_sessionmaker, session_scope
+from app.database.session import session_scope
 from app.worker.artifacts import LocalArtifactStore
 from app.worker.main import _SESSIONS_KEY
 from app.worker.model_checker import EngineSettings, ModelChecker
@@ -25,7 +26,11 @@ from tests.worker.support import JAR, SeededRun
 @pytest.fixture
 async def sessions() -> AsyncIterator[async_sessionmaker[AsyncSession]]:
     """Фабрика сессий на всю сессию тестов."""
-    engine, sessionmaker = create_engine_and_sessionmaker()
+    url = os.environ.get("TEST_DATABASE_URL")
+    if not url:
+        pytest.skip("Set TEST_DATABASE_URL to an isolated migrated test database")
+    engine = create_async_engine(url)
+    sessionmaker = async_sessionmaker(engine, expire_on_commit=False)
     yield sessionmaker
     await engine.dispose()
 
