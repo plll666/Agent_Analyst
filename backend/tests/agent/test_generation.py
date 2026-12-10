@@ -16,11 +16,24 @@ import pytest
 
 from app.agent.generation import (
     AGENT_LOGIC_VERSION,
+    ConfigurationUnavailableError,
     GenerationProfile,
+    assert_snapshot_compatible,
+    build_run_config_snapshot,
+    current_versions,
     generation_profile,
 )
 from app.agent.graph import CycleLimits, run_iteration
-from app.agent.prompts import EXPLANATION_PROMPT_VERSION, MODELING_PROMPT_VERSION
+from app.agent.prompts import (
+    AUDIT_PROMPT_VERSION,
+    EXPLANATION_PROMPT_VERSION,
+    MODELING_PROMPT_VERSION,
+)
+from app.agent.versions import (
+    AUDITOR_VERSION,
+    REASONING_ADAPTER_VERSION,
+    RUN_CONFIG_SCHEMA_VERSION,
+)
 from app.domain.behavioral_model import MODEL_SCHEMA_VERSION, BehavioralModel, Property
 from app.domain.verification import VerificationResult
 from tests.agent.support import FakeLLM, cited_payload, explanation_payload, settings
@@ -183,3 +196,70 @@ async def test_iteration_without_profile_has_nothing_to_compare() -> None:
     )
 
     assert iteration.generation is None
+
+
+def test_versions_registry_and_profile_audit_fields() -> None:
+    """Единый реестр версий и поля аудитора/адаптера присутствуют в профиле (AG-04)."""
+    versions = current_versions()
+    profile = _profile()
+    snapshot = build_run_config_snapshot(settings())
+
+    assert snapshot.schema_version == RUN_CONFIG_SCHEMA_VERSION
+    assert versions.agent_logic == AGENT_LOGIC_VERSION == "agent-dag-2"
+    assert versions.auditor == AUDITOR_VERSION == "auditor-1"
+    assert versions.reasoning_adapter == REASONING_ADAPTER_VERSION
+    assert versions.audit_prompt == AUDIT_PROMPT_VERSION
+    assert profile.audit_prompt_version == AUDIT_PROMPT_VERSION
+    assert profile.auditor_version == AUDITOR_VERSION
+    assert profile.reasoning_adapter_version == REASONING_ADAPTER_VERSION
+    assert profile.llm_config_id.startswith("sha256:")
+
+
+def test_run_config_snapshot_input_key_stability_and_sensitivity() -> None:
+    """``input_key()`` из ``RunConfigSnapshot`` игнорирует секрет и ловит смену рассуждений."""
+    snap_a = build_run_config_snapshot(
+        settings(api_key="secret-1"),
+        reasoning=True,
+        project_id="proj-1",
+        requirement_id="req-1",
+        requirement_text_sha256="sha256:req",
+    )
+    snap_b = build_run_config_snapshot(
+        settings(api_key="secret-2"),
+        reasoning=True,
+        project_id="proj-1",
+        requirement_id="req-1",
+        requirement_text_sha256="sha256:req",
+    )
+    snap_off = build_run_config_snapshot(
+        settings(api_key="secret-1"),
+        reasoning=False,
+        project_id="proj-1",
+        requirement_id="req-1",
+        requirement_text_sha256="sha256:req",
+    )
+
+    assert "secret-1" not in str(snap_a.public_dict())
+    assert snap_a.input_key() == snap_b.input_key()
+    assert snap_a.configuration_fingerprint() == snap_b.configuration_fingerprint()
+    assert snap_a.input_key() != snap_off.input_key()
+    assert snap_a.configuration_fingerprint() != snap_off.configuration_fingerprint()
+
+
+def test_assert_snapshot_compatible_rejects_mismatches() -> None:
+    """Любое расхождение версий или конфигурации провайдера отклоняется явно (§7.1)."""
+    snapshot = build_run_config_snapshot(settings(), reasoning=None)
+    assert_snapshot_compatible(snapshot, settings=settings(api_key="rotated-secret"))
+
+    stale_version = snapshot.model_copy(
+        update={"versions": snapshot.versions.model_copy(update={"auditor": "auditor-0"})}
+    )
+    with pytest.raises(ConfigurationUnavailableError, match=r"versions\.auditor"):
+        assert_snapshot_compatible(stale_version)
+
+    stale_schema = snapshot.model_copy(update={"schema_version": "0"})
+    with pytest.raises(ConfigurationUnavailableError, match="schema_version"):
+        assert_snapshot_compatible(stale_schema)
+
+    with pytest.raises(ConfigurationUnavailableError, match="llm_configuration_version"):
+        assert_snapshot_compatible(snapshot, settings=settings(configuration_version="2"))

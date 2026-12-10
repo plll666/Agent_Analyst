@@ -1,17 +1,8 @@
-"""Модели ответа модели: тот формат, в котором LLM отвечает.
+"""Модели ответа LLM: построение модели, независимый аудит и объяснение контрпримера.
 
 Ответ модели — внешние данные, и проверяются они этими моделями: Instructor
 строит из них схему запроса и ими же разбирает ответ. Поэтому формат ответа и
 формат проверки не могут разъехаться — правка модели здесь меняет и то, и другое.
-
-Отличие от доменной модели одно, и оно только в записи: выражения различаются
-тегом ``op``, а присваивание называет переменную и значение по именам. В домене
-это объединение классов и пара ``{"set": [имя, значение]}``; тег делает выбор
-ветки явным для модели, а не для читателя JSON.
-
-Доменная проверка встроена в сами модели: ``to_domain`` строит доменный объект, а
-``model_validator`` вызывает его сразу после разбора. Ошибка домена становится
-ошибкой проверки ответа, и Instructor переспрашивает модель с её текстом.
 """
 
 from __future__ import annotations
@@ -185,6 +176,91 @@ class WireModelDocument(WireBase):
             raise ValueError(str(error)) from error
 
 
+class WireAuditCoverage(WireBase):
+    """Сопоставление одного фрагмента требования с элементами модели (контракт §8.2)."""
+
+    quote: str
+    transition_names: list[str]
+    property_ids: list[str]
+
+
+class WireAuditFinding(WireBase):
+    """Замечание аудитора о пропуске или искажении текста требования (контракт §8.2)."""
+
+    kind: Literal["UNCOVERED_RULE", "MISSING_PROPERTY"]
+    quote: str
+    message: str = Field(min_length=1)
+
+
+class WireAuditReport(WireBase):
+    """Структурированный ответ независимого аудита модели (контракт §8.2)."""
+
+    status: Literal["PASSED", "REJECTED"]
+    coverage: list[WireAuditCoverage]
+    findings: list[WireAuditFinding]
+    assumptions: list[str]
+    limitations: list[str]
+
+    @model_validator(mode="after")
+    def _validate_audit(self, info: ValidationInfo) -> Self:
+        """Проверить непротиворечивость статуса, дословные цитаты и существование ссылок."""
+        if self.status == "PASSED" and self.findings:
+            raise ValueError("при status='PASSED' список findings обязан быть пуст")
+        if self.status == "REJECTED" and not self.findings:
+            raise ValueError("при status='REJECTED' список findings не может быть пуст")
+
+        context: dict[str, Any] = dict(info.context or {})
+        requirement_text = context.get("requirement_text")
+        known_transitions = (
+            {str(name) for name in context["transition_names"]}
+            if isinstance(context.get("transition_names"), list)
+            else None
+        )
+        known_properties = (
+            {str(pid) for pid in context["property_ids"]}
+            if isinstance(context.get("property_ids"), list)
+            else None
+        )
+
+        for idx, item in enumerate(self.coverage):
+            _check_audit_quote(item.quote, requirement_text, f"coverage[{idx}].quote")
+            if not item.transition_names and not item.property_ids:
+                raise ValueError(
+                    f"coverage[{idx}] должен ссылаться хотя бы на один переход или свойство"
+                )
+            if known_transitions is not None:
+                for tname in item.transition_names:
+                    if tname not in known_transitions:
+                        raise ValueError(
+                            f"coverage[{idx}] ссылается на несуществующий переход {tname!r}"
+                        )
+            if known_properties is not None:
+                for pid in item.property_ids:
+                    if pid not in known_properties:
+                        raise ValueError(
+                            f"coverage[{idx}] ссылается на несуществующее свойство {pid!r}"
+                        )
+
+        for idx, finding in enumerate(self.findings):
+            _check_audit_quote(finding.quote, requirement_text, f"findings[{idx}].quote")
+            if not finding.message.strip():
+                raise ValueError(f"findings[{idx}].message не может быть пустым")
+        return self
+
+
+def _check_audit_quote(quote: str, requirement_text: Any, label: str) -> None:
+    if not quote.strip():
+        raise ValueError(f"{label} не может быть пустым")
+    if isinstance(requirement_text, str):
+        issue = quote_issue(requirement_text, quote)
+        if issue is not None:
+            raise ValueError(
+                f"{label} {quote!r}: {issue}. "
+                f"Приводи только дословные фрагменты не короче {MIN_QUOTE_LENGTH} символов "
+                "и не менее двух слов"
+            )
+
+
 class WireRelatedRequirement(WireBase):
     """Ссылка на фрагмент исходного требования."""
 
@@ -230,12 +306,7 @@ class WireExplanation(WireBase):
         return self
 
     def _check_trace_events(self, context: dict[str, Any]) -> None:
-        """Событие, названное в сценарии, должно быть в трассе.
-
-        Сценарий описывает шаги контрпримера, поэтому переход модели, которого
-        в трассе нет, — выдуманное событие. Гипотеза может ссылаться на события
-        модели вне трассы: это рассуждение о модели, а не пересказ шага.
-        """
+        """Событие, названное в сценарии, должно быть в трассе."""
         names = context.get("transition_names")
         trace = context.get("trace_transitions")
         if not isinstance(names, list) or not isinstance(trace, list):
@@ -263,15 +334,7 @@ class WireExplanation(WireBase):
                 )
 
     def to_explanation(self) -> tuple[VerificationExplanation, tuple[RelatedRequirement, ...]]:
-        """Превратить ответ в доменное объяснение и ссылки на текст.
-
-        Returns:
-            Объяснение и цитаты из требования.
-
-        Raises:
-            ValueError: объяснение неполное или цитата пустая; текст ошибки уходит
-                модели на исправление.
-        """
+        """Превратить ответ в доменное объяснение и ссылки на текст."""
         steps = [item.strip() for item in self.scenario]
         if any(not step for step in steps):
             raise ValueError("scenario содержит пустое предложение: опиши каждый шаг трассы")
@@ -294,11 +357,7 @@ class WireExplanation(WireBase):
 
 
 def _technical_term(text: str) -> str | None:
-    """Найти термин моделчекера, непонятный без TLA+.
-
-    Проверяются отдельные латинские слова и характерные обрывки: подстрочный
-    поиск по всему тексту ловил бы «tla» внутри других слов.
-    """
+    """Найти термин моделчекера, непонятный без TLA+."""
     lowered = text.lower()
     for snippet in _TECHNICAL_SNIPPETS:
         if snippet in lowered:
