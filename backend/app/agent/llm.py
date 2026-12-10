@@ -39,11 +39,6 @@ from instructor.core.exceptions import InstructorRetryException
 from pydantic import BaseModel
 
 from app.agent import tls
-from app.agent.telemetry import active_trace
-from app.services.diagnostics import bind as diagnostic_bind
-from app.services.diagnostics import context as diagnostic_context
-from app.services.diagnostics import event as diagnostic_event
-from app.services.diagnostics import failure as diagnostic_failure
 from app.agent.budget import (
     AnalysisBudget,
     AnalysisBudgetExceededError,
@@ -87,7 +82,12 @@ from app.agent.stages import (
     REASON_REASONING_UNSUPPORTED,
     REASON_TIMEOUT,
 )
+from app.agent.telemetry import active_trace
 from app.domain.input_key import canonical_json
+from app.services.diagnostics import bind as diagnostic_bind
+from app.services.diagnostics import context as diagnostic_context
+from app.services.diagnostics import event as diagnostic_event
+from app.services.diagnostics import failure as diagnostic_failure
 
 logger = logging.getLogger(__name__)
 
@@ -296,7 +296,9 @@ class OpenAILLMClient:
             api_key=settings.api_key,
             timeout=settings.timeout_seconds,
             max_retries=0,
-            http_client=http_client if http_client is not None else openai.DefaultAsyncHttpxClient(verify=tls.client_context()),
+            http_client=http_client
+            if http_client is not None
+            else openai.DefaultAsyncHttpxClient(verify=tls.client_context()),
         )
         self._client: AsyncInstructor = from_openai(self._api, mode=mode)
         self._register_hooks()
@@ -327,16 +329,28 @@ class OpenAILLMClient:
         reasoning_plan: ReasoningPlan | None = None,
     ) -> ModelT:
         """Run a typed provider call with correlated diagnostics and reasoning policy."""
-        marker = diagnostic_context.set({**diagnostic_context.get(), "prompt_version": prompt_version})
+        marker = diagnostic_context.set(
+            {**diagnostic_context.get(), "prompt_version": prompt_version}
+        )
         try:
             return await self._parse_impl(
-                response_model, system=system, user=user, prompt_version=prompt_version,
-                attempts=attempts, context=context, reasoning=reasoning,
+                response_model,
+                system=system,
+                user=user,
+                prompt_version=prompt_version,
+                attempts=attempts,
+                context=context,
+                reasoning=reasoning,
                 reasoning_plan=reasoning_plan,
             )
         except BaseException as error:
             if trace := active_trace.get():
-                trace.failed("CALL_CANCELLED" if isinstance(error, asyncio.CancelledError) else "CALL_FAILED", cancelled=isinstance(error, asyncio.CancelledError))
+                trace.failed(
+                    "CALL_CANCELLED"
+                    if isinstance(error, asyncio.CancelledError)
+                    else "CALL_FAILED",
+                    cancelled=isinstance(error, asyncio.CancelledError),
+                )
             raise
         finally:
             diagnostic_context.reset(marker)
@@ -434,7 +448,9 @@ class OpenAILLMClient:
                     "extra_body": extra_body,
                 }
                 if token_decision.applied_param is not None:
-                    create_kwargs[self._settings.token_limit_parameter or "max_tokens"] = token_decision.applied_param
+                    create_kwargs[self._settings.token_limit_parameter or "max_tokens"] = (
+                        token_decision.applied_param
+                    )
 
                 try:
                     coro = self._client.chat.completions.create_with_completion(**create_kwargs)
