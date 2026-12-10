@@ -1,9 +1,9 @@
-"""Ворота перед движком: модель проверяется на честность, а не на красоту."""
+"""Ворота перед аудитом и движком: честность, цитаты, полнота статусов и переходов."""
 
 from copy import deepcopy
 from typing import Any
 
-from app.agent.self_check import check
+from app.agent.self_check import allows_resumption_from_state, check
 from app.domain.behavioral_model import BehavioralModel
 
 REQUIREMENT = (
@@ -14,13 +14,13 @@ QUOTE = "Заявка после согласования может быть и
 
 
 def _document() -> dict[str, Any]:
-    """Модель с цитатами: такой документ ворота пропускают."""
+    """Модель с цитатами и используемыми значениями enum."""
     return {
         "variables": [
             {
                 "name": "status",
                 "type": "enum",
-                "values": ["Created", "Approved", "Executed"],
+                "values": ["Created", "Approved"],
                 "source_reference": QUOTE,
             },
             {"name": "approved", "type": "boolean", "source_reference": QUOTE},
@@ -175,3 +175,78 @@ def test_quote_inside_a_word_is_rejected() -> None:
     problems = check(_model(document), REQUIREMENT)
 
     assert any("переход 'Approve'" in problem for problem in problems)
+
+
+def test_unused_enum_status_value_is_rejected() -> None:
+    """AG-02.4: объявленный, но нигде не используемый статус — потерянное ветвление."""
+    document = _document()
+    document["variables"][0]["values"] = ["Created", "Approved", "Rejected"]
+
+    problems = check(_model(document), REQUIREMENT)
+
+    assert any(
+        "Rejected" in problem and "неиспользуемые значения" in problem for problem in problems
+    )
+
+
+def test_explicit_latin_status_omitted_from_model_is_rejected() -> None:
+    """AG-02.4: явно перечисленные статусы в тексте не должны бесследно пропадать."""
+    req = (
+        "Статусы заявки: Created, Approved, Rejected. "
+        "Заявка после согласования может быть исполнена."
+    )
+    problems = check(_model(), req)
+
+    assert any("Rejected" in problem for problem in problems)
+
+
+def test_resumption_from_closed_and_cancelled_states_is_allowed() -> None:
+    """AG-02.5: статусы Closed/Cancelled не считаются терминальными вопреки тексту."""
+    req = (
+        "Заявка может быть переведена в Closed или Cancelled. "
+        "Пользователь может возобновить работу после закрытия и вернуть её в работу."
+    )
+    q1 = "Заявка может быть переведена в Closed или Cancelled."
+    q2 = "Пользователь может возобновить работу после закрытия и вернуть её в работу."
+    document = {
+        "variables": [
+            {
+                "name": "status",
+                "type": "enum",
+                "values": ["Active", "Closed", "Cancelled"],
+                "source_reference": q1,
+            }
+        ],
+        "initial": {"status": "Active"},
+        "transitions": [
+            {
+                "name": "Close",
+                "guard": {"eq": [{"var": "status"}, "Active"]},
+                "effects": [{"set": ["status", "Closed"]}],
+                "source_reference": q1,
+            },
+            {
+                "name": "Cancel",
+                "guard": {"eq": [{"var": "status"}, "Active"]},
+                "effects": [{"set": ["status", "Cancelled"]}],
+                "source_reference": q1,
+            },
+            {
+                "name": "Reopen",
+                "guard": {"in": [{"var": "status"}, ["Closed", "Cancelled"]]},
+                "effects": [{"set": ["status", "Active"]}],
+                "source_reference": q2,
+            },
+        ],
+        "properties": [
+            {
+                "id": "P1",
+                "type": "reachable",
+                "expression": {"eq": [{"var": "status"}, "Active"]},
+                "source_reference": q2,
+            }
+        ],
+    }
+
+    assert allows_resumption_from_state(req) is True
+    assert check(_model(document), req) == []

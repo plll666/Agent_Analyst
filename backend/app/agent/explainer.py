@@ -1,20 +1,11 @@
-"""Объяснение контрпримера на языке требований.
-
-Модель получает только факт от движка: свойство и трассу. Она не пересчитывает
-перебор и не правит модель — на выходе только сценарий, гипотеза, класс причины и
-вопрос. Цитаты из требования проверяются на вхождение в исходный текст: ссылка на
-фразу, которой в задании нет, — такая же выдумка, как выдуманный шаг трассы.
-
-Проверки живут в модели ответа (:class:`app.agent.schema_models.WireExplanation`),
-поэтому негодный ответ не отбрасывается молча: Instructor переспрашивает модель с
-текстом нарушения.
-"""
+"""Объяснение контрпримера на языке требований."""
 
 import json
 from dataclasses import dataclass
 
 from app.agent.llm import LLMClient
 from app.agent.prompts import EXPLANATION_PROMPT_VERSION, EXPLANATION_SYSTEM, explanation_user
+from app.agent.reasoning import ReasoningPlan
 from app.agent.schema_models import WireExplanation
 from app.domain.behavioral_model import BehavioralModel
 from app.domain.verification import (
@@ -41,6 +32,7 @@ async def explain_result(
     result: VerificationResult,
     attempts: int,
     reasoning: bool | None = None,
+    reasoning_plan: ReasoningPlan | None = None,
 ) -> AgentExplanation:
     """Объяснить нарушение свойства по трассе контрпримера.
 
@@ -52,12 +44,14 @@ async def explain_result(
         attempts: Сколько попыток дать модели на исправление ответа.
         reasoning: Рассуждать ли модели до ответа; ``None`` — поведение
             провайдера по умолчанию.
+        reasoning_plan: Явный план адаптера рассуждений для текущего прогона.
 
     Returns:
         Сценарий, гипотеза, класс причины, вопрос и цитаты из требования.
 
     Raises:
         ValueError: результат не является нарушением — объяснять нечего.
+        ReasoningUnsupportedError: провайдер отклонил режим рассуждений.
         LLMResponseError: пригодный ответ не получился за отведённые попытки.
         LLMError: провайдер недоступен или отказал в запросе.
     """
@@ -80,6 +74,7 @@ async def explain_result(
             "trace_transitions": _trace_transitions(result),
         },
         reasoning=reasoning,
+        reasoning_plan=reasoning_plan,
     )
     explanation, related = wire.to_explanation()
     return AgentExplanation(explanation=explanation, related_requirements=related)
@@ -100,11 +95,7 @@ def _trace_steps(result: VerificationResult) -> int:
 
 
 def _trace_transitions(result: VerificationResult) -> list[str]:
-    """Переходы, которые действительно есть в трассе.
-
-    Список уходит в проверку ответа: событие, названное агентом, но
-    отсутствующее в трассе, — такая же выдумка, как лишний шаг.
-    """
+    """Переходы, которые действительно есть в трассе."""
     if result.counterexample is None:
         return []
     return [step.transition for step in result.counterexample.steps if step.transition is not None]

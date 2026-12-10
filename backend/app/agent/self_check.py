@@ -1,46 +1,67 @@
-"""Ворота перед вызовом движка: модель готова к проверке?
+"""Ворота перед вызовом аудита и движка: модель готова к проверке?
 
-Проверяются два свойства модели, и оба — про её честность, а не про красоту.
+Проверяются объективные критерии честности и полноты без LLM:
 
-**Правила модели должны быть из текста.** У каждого перехода и каждого свойства
-есть ссылка на требование, и это дословный фрагмент текста. Если ссылки нет или
-она выдумана, элемент придуман агентом. Именно так исчезает контрпример: модель
-«уточняется» до состояния, в котором нарушать нечего, — и система радостно
-сообщает, что нарушений нет. У переменной ссылка необязательна (состояние могло
-быть и не названо в тексте), но если она есть, она тоже должна быть из текста.
+1. **Правила модели должны быть из текста.** У каждого перехода и каждого
+   свойства есть дословная цитата из требования; выдуманных цитат нет и у
+   переменных.
+2. **Свойство должно зависеть от поведения.** Константные тавтологии
+   отсекаются до дорогостоящего перебора.
+3. **Заявленные статусы (enum) реально используются (AG-02.4).** Мёртвые
+   значения enum, не участвующие ни в начальном состоянии/переходах, ни в
+   свойствах, говорят о потере логики статусов или слиянии ветвей; явно
+   перечисленные в тексте латинские/закавыченные статусы не должны молча
+   отбрасываться.
 
-**Свойство должно зависеть от поведения.** Свойство-константа истинно при любом
-состоянии: формально проверка даёт «нарушений нет», а на самом деле не проверено
-ничего. Такой дешёвый успех опаснее явной ошибки, поэтому он отсекается здесь.
-
-Модуль чистый: ни БД, ни сети, ни LLM. Проверку можно прогнать на любой модели и
-на любом тексте требования.
+Примечание (AG-02.5): ворота **не** навязывают терминальность по названию
+статуса (например, ``Closed`` / ``Cancelled`` / ``Закрыта``) — если текст
+разрешает возобновление или последующее действие, исходящие переходы законны.
 """
 
 from __future__ import annotations
 
+import re
+
 from app.agent.citations import quote_issue
-from app.domain.behavioral_model import BehavioralModel
-from app.domain.expressions import AndExpr, Effect, EqExpr, Expression, InExpr, VarExpr
+from app.domain.behavioral_model import BehavioralModel, Variable
+from app.domain.expressions import AndExpr, Effect, EqExpr, Expression, InExpr, Scalar, VarExpr
 
 _EXPRESSION_NODES = (VarExpr, AndExpr, EqExpr, InExpr)
 
+_STATUS_ENUMERATION_RE = re.compile(
+    r"(?:статусы|статус(?:ах|ов)?|состояния|statuses|states)"
+    r"(?:\s+[а-яёa-z0-9_-]+){0,2}\s*[:—-]\s*([^\n.;]+)",
+    re.IGNORECASE,
+)
+_EXPLICIT_LATIN_STATUS_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]{2,})\b")
+_RESUMPTION_CUE_RE = re.compile(
+    r"(?:возобнов|переоткр|повторн|после\s+закрыт|после\s+отмен|апелляц|reopen|resume)",
+    re.IGNORECASE,
+)
+
 
 def check(model: BehavioralModel, requirement_text: str) -> list[str]:
-    """Перечислить, что мешает проверить модель как есть.
+    """Перечислить, что мешает передать модель дальше на аудит и движку.
 
     Args:
         model: Построенная агентом модель.
         requirement_text: Текст требования, по которому она построена.
 
     Returns:
-        Список замечаний; пустой означает, что модель можно отдавать движку.
+        Список замечаний; пустой означает, что модель прошла ворота.
     """
     problems: list[str] = []
     problems.extend(_rule_citation_problems(model, requirement_text))
     problems.extend(_variable_citation_problems(model, requirement_text))
     problems.extend(_trivial_property_problems(model))
+    problems.extend(_unused_enum_value_problems(model))
+    problems.extend(_explicit_status_preservation_problems(model, requirement_text))
     return problems
+
+
+def allows_resumption_from_state(requirement_text: str) -> bool:
+    """Указывает ли текст требования на возможность возобновления или повторного открытия."""
+    return bool(_RESUMPTION_CUE_RE.search(requirement_text))
 
 
 def _rule_citation_problems(model: BehavioralModel, requirement_text: str) -> list[str]:
@@ -105,6 +126,124 @@ def _trivial_property_problems(model: BehavioralModel) -> list[str]:
                 "оно истинно при любом состоянии, проверять в нём нечего"
             )
     return problems
+
+
+def _unused_enum_value_problems(model: BehavioralModel) -> list[str]:
+    """Каждое значение enum обязано использоваться в правилах или свойствах (AG-02.4)."""
+    enum_vars = [var for var in model.variables if var.type == "enum" and var.values]
+    if not enum_vars:
+        return []
+    used = _collect_enum_uses(model, enum_vars)
+    problems: list[str] = []
+    for var in enum_vars:
+        assert var.values is not None
+        unused = [val for val in var.values if val not in used[var.name]]
+        if unused:
+            joined = ", ".join(repr(v) for v in unused)
+            problems.append(
+                f"переменная {var.name!r} объявляет неиспользуемые значения {joined}: "
+                "используй все явно перечисленные статусы в переходах и свойствах"
+            )
+    return problems
+
+
+def _explicit_status_preservation_problems(
+    model: BehavioralModel, requirement_text: str
+) -> list[str]:
+    """Явно перечисленные в тексте латинские статусы не должны бесследно исчезать."""
+    enumerated_statuses = _extract_explicit_latin_statuses(requirement_text)
+    if len(enumerated_statuses) < 2:
+        return []
+
+    model_tokens: set[str] = set()
+    for var in model.variables:
+        model_tokens.add(var.name.lower())
+        if var.values:
+            model_tokens.update(v.lower() for v in var.values)
+
+    missing = [status for status in enumerated_statuses if status.lower() not in model_tokens]
+    if not missing:
+        return []
+    return [
+        "в тексте явно названы статусы "
+        + ", ".join(repr(s) for s in missing)
+        + ", которых нет в модели: сохраняй разные статусы отдельно"
+    ]
+
+
+def _extract_explicit_latin_statuses(requirement_text: str) -> list[str]:
+    """Достать явно перечисленные латинские имена статусов из списков вида ``статусы: A, B``."""
+    found: list[str] = []
+    seen: set[str] = set()
+    for match in _STATUS_ENUMERATION_RE.finditer(requirement_text):
+        tail = match.group(1)
+        if "," not in tail and "/" not in tail:
+            continue
+        for token_match in _EXPLICIT_LATIN_STATUS_RE.finditer(tail):
+            token = token_match.group(1)
+            lowered = token.lower()
+            if lowered not in seen:
+                seen.add(lowered)
+                found.append(token)
+    return found
+
+
+def _collect_enum_uses(model: BehavioralModel, enum_vars: list[Variable]) -> dict[str, set[str]]:
+    """Собрать все значения enum, встречающиеся в initial, guards, effects и properties."""
+    enum_names = {var.name for var in enum_vars}
+    used: dict[str, set[str]] = {name: set() for name in enum_names}
+
+    for name in enum_names:
+        initial_val = model.initial.get(name)
+        if isinstance(initial_val, str):
+            used[name].add(initial_val)
+
+    for transition in model.transitions:
+        _collect_expression_enum_values(transition.guard, enum_names, used)
+        for effect in transition.effects:
+            var_name, value = effect.set
+            if var_name in used and isinstance(value, str):
+                used[var_name].add(value)
+
+    for prop in model.properties:
+        if prop.expression is not None:
+            _collect_expression_enum_values(prop.expression, enum_names, used)
+
+    return used
+
+
+def _collect_expression_enum_values(
+    expr: Expression, enum_names: set[str], used: dict[str, set[str]]
+) -> None:
+    if isinstance(expr, AndExpr):
+        for arg in expr.args:
+            _collect_expression_enum_values(arg, enum_names, used)
+        return
+    if isinstance(expr, EqExpr):
+        left, right = expr.args
+        _record_eq_pair(left, right, enum_names, used)
+        _record_eq_pair(right, left, enum_names, used)
+        for operand in expr.args:
+            if isinstance(operand, _EXPRESSION_NODES):
+                _collect_expression_enum_values(operand, enum_names, used)
+        return
+    if isinstance(expr, InExpr):
+        if isinstance(expr.value, VarExpr) and expr.value.name in enum_names:
+            for member in expr.members:
+                if isinstance(member, str):
+                    used[expr.value.name].add(member)
+        elif isinstance(expr.value, _EXPRESSION_NODES):
+            _collect_expression_enum_values(expr.value, enum_names, used)
+
+
+def _record_eq_pair(
+    var_side: Expression | Scalar,
+    val_side: Expression | Scalar,
+    enum_names: set[str],
+    used: dict[str, set[str]],
+) -> None:
+    if isinstance(var_side, VarExpr) and var_side.name in enum_names and isinstance(val_side, str):
+        used[var_side.name].add(val_side)
 
 
 def _changed_variables(model: BehavioralModel) -> set[str]:

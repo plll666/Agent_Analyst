@@ -19,7 +19,15 @@ from app.agent.llm import (
     LLMResponseError,
     LLMSettings,
     OpenAILLMClient,
+    ReasoningUnsupportedError,
     client_from_env,
+    llm_config_id,
+)
+from app.agent.reasoning import (
+    ReasoningCapabilityState,
+    ReasoningConfirmation,
+    collect_reasoning_confirmations,
+    resolve_reasoning_plan,
 )
 from tests.agent.support import settings
 
@@ -322,3 +330,141 @@ async def test_transport_retries_are_limited() -> None:
         await client.parse(Answer, system="s", user="u", prompt_version="v1", attempts=1)
 
     assert len(calls) == 2
+
+
+async def test_reasoning_plan_supports_deepseek_thinking_and_none_adapter() -> None:
+    """Адаптер ``deepseek_thinking`` шлёт ``thinking``, а ``none`` не добавляет параметров."""
+    bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return _completion('{"value": 11}')
+
+    plan_deepseek = resolve_reasoning_plan(
+        requested=True,
+        capability_state=ReasoningCapabilityState.SUPPORTED,
+        adapter_name="deepseek_thinking",
+    )
+    plan_none = resolve_reasoning_plan(
+        requested=True,
+        capability_state=ReasoningCapabilityState.SUPPORTED,
+        adapter_name="none",
+    )
+    client = _client(handler, reasoning_adapter="deepseek_thinking")
+
+    await client.parse(
+        Answer,
+        system="s",
+        user="u",
+        prompt_version="v1",
+        attempts=1,
+        reasoning_plan=plan_deepseek,
+    )
+    await client.parse(
+        Answer,
+        system="s",
+        user="u",
+        prompt_version="v1",
+        attempts=1,
+        reasoning_plan=plan_none,
+    )
+
+    assert bodies[0]["thinking"] == {"type": "enabled"}
+    assert "reasoning_effort" not in bodies[0]
+    assert "thinking" not in bodies[1]
+    assert "reasoning_effort" not in bodies[1]
+
+
+async def test_reasoning_rejection_raises_without_retry_or_fallback() -> None:
+    """Отказ 400 на параметр рассуждений не повторяется и не откатывается молча."""
+    calls: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(json.loads(request.content))
+        return httpx.Response(
+            400, json={"error": {"message": "unknown parameter reasoning_effort"}}
+        )
+
+    client = _client(handler, transport_retries=3, transport_backoff_seconds=0)
+
+    with pytest.raises(ReasoningUnsupportedError, match="отклонил параметр рассуждений"):
+        await client.parse(
+            Answer,
+            system="s",
+            user="u",
+            prompt_version="v1",
+            attempts=1,
+            reasoning=True,
+        )
+
+    assert len(calls) == 1
+    assert calls[0]["reasoning_effort"] == "high"
+
+
+async def test_confirm_reasoning_and_no_cot_in_logs(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Подтверждение рассуждений фиксируется без записи сырого текста CoT в логи."""
+    secret_cot = "SECRET_STEP_BY_STEP_COT_SHOULD_NOT_BE_LOGGED"
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-cot",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "test-model",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": '{"value": 7}',
+                            "reasoning_content": secret_cot,
+                        },
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 5,
+                    "completion_tokens": 15,
+                    "total_tokens": 20,
+                    "completion_tokens_details": {"reasoning_tokens": 9},
+                },
+            },
+        )
+
+    client = _client(handler)
+    with (
+        caplog.at_level(logging.INFO, logger="app.agent.llm"),
+        collect_reasoning_confirmations() as confirmations,
+    ):
+        answer = await client.parse(
+            Answer,
+            system="s",
+            user="u",
+            prompt_version="v1",
+            attempts=1,
+            reasoning=True,
+        )
+
+    assert answer.value == 7
+    assert client.last_reasoning_confirmation is ReasoningConfirmation.CONFIRMED
+    assert confirmations == [ReasoningConfirmation.CONFIRMED]
+    assert secret_cot not in caplog.text
+    assert "reasoning_confirmation=CONFIRMED" in caplog.text
+
+
+def test_llm_config_id_ignores_api_key_and_changes_on_version() -> None:
+    """Ротация ключа API сохраняет ``llm_config_id``, а смена версии/адаптера — меняет."""
+    base = llm_config_id(settings(api_key="secret-a"))
+    rotated = llm_config_id(settings(api_key="secret-b"))
+    re_versioned = llm_config_id(settings(api_key="secret-a", configuration_version="2"))
+    changed_adapter = llm_config_id(
+        settings(api_key="secret-a", reasoning_adapter="deepseek_thinking")
+    )
+
+    assert base == rotated
+    assert base != re_versioned
+    assert base != changed_adapter

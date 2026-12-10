@@ -4,11 +4,12 @@
 агента и ядра. Здесь только то, что нужно графу: репортер, который помнит время
 начала и считает длительность, и факт перестроения ``agent.rebuild``.
 
-Почему перестроение — отдельный тип события: это не этап, а переход между
-ступенями DAG. У него нет ни начала, ни конца, поэтому :class:`AgentRebuild`
-передаётся тем же callback'ом, что и :class:`~app.domain.stages.Stage`.
-
-Модуль ничего не знает про БД и SSE: событие получает вызывающая сторона.
+Совместимость с границей ответственности спринта 4: до обновления
+:mod:`app.domain.stages` со стороны Backend множество допустимых имён этапов
+в домене может ещё не содержать ``"audit"``. :meth:`StageReporter.start`
+сверяет имя этапа с ``app.domain.stages`` перед созданием ``Stage`` — до слияния
+доменного расширения прогон не падает, а сразу после добавления ``"audit"`` на
+Backend этап начинает эмититься автоматически.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ from typing import Literal, Protocol
 
 from pydantic import Field
 
+from app.domain import stages as domain_stages
 from app.domain.base import WireModel
 from app.domain.stages import Stage, StageScope, StageState
 from app.domain.verification import Statistics
@@ -31,12 +33,21 @@ __all__ = [
     "CORE_STAGE_NAMES",
     "AgentEvent",
     "AgentRebuild",
+    "REASON_ANALYSIS_BUDGET_EXCEEDED",
+    "REASON_AUDIT_ERROR",
+    "REASON_AUDIT_REJECTED",
+    "REASON_BUSINESS_DECISION_REQUIRED",
     "REASON_CANCEL_REQUESTED",
     "REASON_CHECK_FAILED",
+    "REASON_CONFIGURATION_UNAVAILABLE",
+    "REASON_FIX_NOT_APPLICABLE",
     "REASON_GATE_REJECTED",
+    "REASON_INVALID_JSON",
     "REASON_INVALID_RESPONSE",
     "REASON_LLM_UNAVAILABLE",
     "REASON_MODEL_INTERPRETATION_ERROR",
+    "REASON_RATE_LIMIT",
+    "REASON_REASONING_UNSUPPORTED",
     "REASON_TIMEOUT",
     "Stage",
     "StageEmitter",
@@ -50,6 +61,7 @@ StageName = Literal[
     # Этапы агента (DAG анализа).
     "build",
     "gate",
+    "audit",
     "check",
     "explain",
     # Этапы ядра (компилятор и модель).
@@ -61,14 +73,23 @@ StageName = Literal[
 ]
 """Имя этапа из набора своего scope: агентского или ядерного."""
 
-AGENT_STAGE_NAMES = frozenset({"build", "gate", "check", "explain"})
-"""Имена этапов агента — как в контракте §5.1."""
+AGENT_STAGE_NAMES = frozenset({"build", "gate", "audit", "check", "explain"})
+"""Имена этапов агента — как в контракте спринта 4 (§8.1)."""
 
 CORE_STAGE_NAMES = frozenset({"validate", "compile_tla", "sany_check", "tlc_run", "parse_result"})
 """Имена этапов ядра — как в контракте §5.1."""
 
 REASON_GATE_REJECTED = "GATE_REJECTED"
-"""Модель не прошла ворота цитат."""
+"""Модель не прошла ворота цитат и правил."""
+
+REASON_AUDIT_REJECTED = "AUDIT_REJECTED"
+"""Независимый аудит обнаружил пропуск или искажение правила."""
+
+REASON_AUDIT_ERROR = "AUDIT_ERROR"
+"""Этап аудита завершился ошибкой ответа или провайдера."""
+
+REASON_REASONING_UNSUPPORTED = "REASONING_UNSUPPORTED"
+"""Явно запрошенный режим рассуждений не поддерживается провайдером."""
 
 REASON_MODEL_INTERPRETATION_ERROR = "MODEL_INTERPRETATION_ERROR"
 """Объяснение признало причиной нарушения ошибку самой модели."""
@@ -88,13 +109,27 @@ REASON_INVALID_RESPONSE = "INVALID_RESPONSE"
 REASON_CHECK_FAILED = "CHECK_FAILED"
 """Проверка свойства упала: движок или адаптер завершились исключением."""
 
+REASON_ANALYSIS_BUDGET_EXCEEDED = "ANALYSIS_BUDGET_EXCEEDED"
+"""Общий бюджет времени анализа исчерпан."""
+
+REASON_CONFIGURATION_UNAVAILABLE = "CONFIGURATION_UNAVAILABLE"
+"""Сохранённый снимок конфигурации больше не совместим с текущим кодом или моделью."""
+
+REASON_RATE_LIMIT = "LLM_RATE_LIMIT"
+"""Провайдер LLM ограничил частоту запросов (HTTP 429)."""
+
+REASON_INVALID_JSON = "LLM_INVALID_JSON"
+"""Провайдер вернул неразбираемый или усечённый JSON."""
+
+REASON_BUSINESS_DECISION_REQUIRED = "BUSINESS_DECISION_REQUIRED"
+"""Автоматическое исправление требует бизнес-решения от пользователя."""
+
+REASON_FIX_NOT_APPLICABLE = "FIX_NOT_APPLICABLE"
+"""Точечное исправление неприменимо к текущему результату проверки."""
+
 
 class AgentRebuild(WireModel):
-    """Факт перестроения модели: с какой ступени на какую и почему.
-
-    Перестройка — не этап, а переход: она не «выполняется», а случается между
-    этапами. Поэтому у неё своя форма события (``agent.rebuild`` в SSE).
-    """
+    """Факт перестроения модели: с какой ступени на какую и почему."""
 
     from_build_index: int = Field(ge=0)
     to_build_index: int = Field(ge=0)
@@ -108,11 +143,7 @@ AgentEvent = Stage | AgentRebuild
 
 
 class StageEmitter(Protocol):
-    """Куда агент сообщает о ходе прогона.
-
-    Реализацию даёт вызывающая сторона (воркер): она добавляет иденчность
-    прогона и сохраняет события. Агент не знает ни про БД, ни про SSE.
-    """
+    """Куда агент сообщает о ходе прогона."""
 
     async def __call__(self, event: AgentEvent) -> None:
         """Принять событие этапа или перестроения."""
@@ -120,16 +151,7 @@ class StageEmitter(Protocol):
 
 
 class StageReporter:
-    """Собирает события этапов одного прогона и отправляет их эмиттеру.
-
-    Один репортер на итерацию: он помнит время начала каждого этапа, считает
-    длительность и следит, чтобы завершение относилось к начатому этапу.
-    Когда эмиттера нет (например, в тестах без наблюдаемости), репортер молча
-    ничего не делает — граф работает одинаково в обоих случаях.
-
-    Сбой наблюдаемости не должен ломать прогон: исключение эмиттера гасится и
-    попадает в лог. Сохранение событий — отдельная гарантия доставки backend.
-    """
+    """Обёртка над ``emit_stage`` с началом, длительностью и защитой порядка."""
 
     def __init__(self, emit: StageEmitter | None = None) -> None:
         self._emit = emit
@@ -154,9 +176,22 @@ class StageReporter:
 
         Returns:
             Идентификатор этапа для :meth:`finish`; пустая строка, если
-            наблюдаемости нет.
+            наблюдаемости нет или имя этапа ещё не добавлено в ``domain.stages``.
         """
         if self._emit is None:
+            return ""
+        allowed = (
+            domain_stages.AGENT_STAGE_NAMES
+            if scope is StageScope.AGENT
+            else domain_stages.CORE_STAGE_NAMES
+        )
+        if name not in allowed:
+            logger.debug(
+                "этап %s/%s не включён в domain.stages (%s) — событие пропущено",
+                scope,
+                name,
+                sorted(allowed),
+            )
             return ""
         stage_id = uuid.uuid4().hex
         stage = Stage(
@@ -183,11 +218,7 @@ class StageReporter:
         message: str | None = None,
         statistics: Statistics | None = None,
     ) -> None:
-        """Закрыть этап: у завершённого есть время конца и длительность.
-
-        Повторное завершение игнорируется: один этап получает одно конечное
-        состояние, и второе означало бы смену исхода задним числом.
-        """
+        """Закрыть этап: у завершённого есть время конца и длительность."""
         started = self._started.pop(stage_id, None)
         if started is None:
             return
@@ -226,12 +257,7 @@ class StageReporter:
         )
 
     def child(self, stage_id: str) -> StageEmitter:
-        """Эмиттер, вкладывающий события ядра в указанный этап.
-
-        Этапы ядра (``validate``, ``tlc_run`` и остальные) приходят от адаптера
-        движка без родителя. Родителя знает граф, поэтому он подставляет
-        ``parent_stage_id`` и ступень, а не заставляет ядро помнить про DAG.
-        """
+        """Эмиттер, вкладывающий события ядра в указанный этап."""
         parent = self._started.get(stage_id)
 
         async def emit(event: AgentEvent) -> None:
