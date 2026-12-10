@@ -22,21 +22,24 @@
 
 import asyncio
 import contextlib
+import hashlib
 import logging
 import os
 import uuid
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from arq.connections import RedisSettings
 from arq.jobs import Job, JobStatus
 from pydantic import ValidationError
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.agent.explainer import explain_result
-from app.agent.llm import LLMClient, LLMError, LLMSettings, client_from_env
+from app.agent.llm import LLMClient, LLMError, LLMSettings, OpenAILLMClient, client_from_env
 from app.agent.orchestrator import (
     ENGINE_WHEN_AGENT_FAILED,
     AgentEvent,
@@ -48,8 +51,10 @@ from app.agent.stages import (
     REASON_GATE_REJECTED,
     REASON_MODEL_INTERPRETATION_ERROR,
 )
-from app.database.models import Verification, VerificationEvent
-from app.database.session import create_engine_and_sessionmaker, session_scope
+from app.agent.telemetry import CallTrace, active_trace
+from app.config import get_settings
+from app.database.models import RunDelivery, Verification, VerificationEvent, WorkerState
+from app.database.session import create_engine_and_sessionmaker
 from app.domain.behavioral_model import BehavioralModel, Property
 from app.domain.explanation import summary_for
 from app.domain.stages import (
@@ -67,8 +72,34 @@ from app.domain.verification import (
     VerificationStatus,
 )
 from app.repositories import runs
-from app.services.run_key import analysis_input_key
-from app.worker.artifacts import LocalArtifactStore, RunArtifacts, StoredArtifact
+from app.services.diagnostics import (
+    bind as diagnostic_bind,
+)
+from app.services.diagnostics import (
+    context as diagnostic_context,
+)
+from app.services.diagnostics import (
+    event as diagnostic_event,
+)
+from app.services.diagnostics import (
+    failure as diagnostic_failure,
+)
+from app.services.llm_capacity import CapacityLLMClient
+from app.services.run_key import (
+    analysis_input_key,
+    executable_snapshot,
+    llm_config_id,
+    model_check_config_snapshot,
+    model_check_input_key,
+)
+from app.services.storage import StorageUnavailableError
+from app.worker.artifacts import (
+    DurableArtifactStore,
+    LocalArtifactStore,
+    RunArtifacts,
+    StoredArtifact,
+)
+from app.worker.leases import LeaseLostError, ownership, session_scope
 from app.worker.model_checker import EngineSettings, ModelChecker
 from app.worker.repository import (
     AnalysisContext,
@@ -78,7 +109,9 @@ from app.worker.repository import (
     load_analysis_context,
     load_run_context,
     save_artifact_rows,
+    save_llm_metrics,
     save_model_version,
+    save_property_result,
     save_result,
 )
 
@@ -160,7 +193,7 @@ async def run_analysis(
         return await _run_cancellable(
             sessions, identifier, _run_agent_iteration(ctx, identifier, reasoning)
         )
-    except CheckBehaviorError:
+    except (CheckBehaviorError, LeaseLostError):
         raise
     except (asyncio.CancelledError, TimeoutError):
         # arq ждёт нас по job_timeout, снятие по рестарту прерывает работу
@@ -176,6 +209,9 @@ async def run_analysis(
         # обязан описать, что упало, иначе фронт показывал бы «идёт анализ».
         await _finalize_crashed(sessions, identifier, f"итерация упала: {error!r}")
         raise
+    finally:
+        ownership.set(None)
+        diagnostic_context.set({})
 
 
 async def _run_agent_iteration(
@@ -187,32 +223,49 @@ async def _run_agent_iteration(
     store: LocalArtifactStore = ctx[_STORE_KEY]
     client: LLMClient | None = ctx.get(_LLM_KEY)
 
-    existing = await _check_run_is_pending(sessionmaker, identifier)
-    if existing is not None:
-        return existing
-
     try:
         context = await load_analysis_context(sessionmaker, identifier)
     except VerificationNotFoundError as missing:
         raise CheckBehaviorError(str(missing)) from missing
 
     async with session_scope(sessionmaker) as session:
-        expected_key = await session.scalar(
-            select(Verification.input_key).where(Verification.id == identifier)
-        )
+        stored_run = await session.get(Verification, identifier)
+        assert stored_run is not None
+        expected_key = stored_run.input_key
+        snapshot = stored_run.run_config
+        deadline_at = stored_run.deadline_at
     if expected_key and context.requirement_id and context.requirement_text:
-        actual_key = analysis_input_key(
-            project_id=context.project_id,
-            requirement_id=context.requirement_id,
-            requirement_text=context.requirement_text,
-            reasoning=reasoning,
-        )
-        if actual_key != expected_key:
-            return await _fail_without_llm(
-                sessionmaker,
-                context,
-                "Конфигурация анализа изменилась после постановки задачи; запустите анализ заново",
+        if (
+            not snapshot
+            or not executable_snapshot(snapshot)
+            or not await _engine_binary_available(EngineSettings.from_env())
+            or analysis_input_key(
+                project_id=context.project_id,
+                requirement_id=context.requirement_id,
+                requirement_text=context.requirement_text,
+                reasoning=reasoning,
+                snapshot=snapshot,
             )
+            != expected_key
+        ):
+            async with session_scope(sessionmaker) as session:
+                row = await session.get(Verification, identifier)
+                assert row is not None
+                row.reason_code = "CONFIGURATION_UNAVAILABLE"
+            await _finalize_crashed(
+                sessionmaker, identifier, "Сохранённая конфигурация недоступна этому воркеру"
+            )
+            return str(VerificationStatus.ENGINE_ERROR)
+        engine = snapshot["engine"]
+        checker = ModelChecker(
+            replace(
+                EngineSettings.from_env(),
+                timeout_seconds=engine["timeout_seconds"],
+                state_limit=engine["state_limit"],
+                workers=engine["workers"],
+            )
+        )
+        reasoning = snapshot["llm"].get("send_reasoning", snapshot["llm"]["reasoning"])
 
     if client is None:
         return await _fail_without_llm(sessionmaker, context)
@@ -225,6 +278,7 @@ async def _run_agent_iteration(
     # и последняя версия артефактов должна заменить предыдущую, а не задвоиться.
     artifacts: dict[str, StoredArtifact] = {}
     active_check: Stage | None = None
+    storage_failed = False
 
     async def check_property(model: BehavioralModel, prop: Property) -> VerificationResult:
         async def emit_core(stage: Stage) -> None:
@@ -238,17 +292,35 @@ async def _run_agent_iteration(
             await emit_stage(stage)
 
         outcome = await checker.check(model, prop, emit_stage=emit_core)
-        for stored in store.save_run(
-            str(context.verification_id),
-            [
-                RunArtifacts(
-                    property_id=prop.id,
-                    spec=outcome.spec.tla,
-                    cfg=outcome.spec.cfg,
-                    output=outcome.output,
-                )
-            ],
-        ):
+        await save_property_result(
+            sessionmaker,
+            context,
+            active_check.build_index if active_check else 0,
+            prop.id,
+            prop.description,
+            outcome.result,
+        )
+        nonlocal storage_failed
+        try:
+            stored_files = await asyncio.to_thread(
+                store.save_run,
+                str(context.verification_id),
+                [
+                    RunArtifacts(
+                        property_id=prop.id,
+                        spec=outcome.spec.tla,
+                        cfg=outcome.spec.cfg,
+                        output=outcome.output,
+                    )
+                ],
+                project_id=context.project_id,
+                model_version_id=context.model_version_id,
+                build_index=active_check.build_index if active_check else 0,
+            )
+        except StorageUnavailableError:
+            storage_failed = True
+            raise
+        for stored in stored_files:
             artifacts[stored.storage_uri] = stored
         return outcome.result
 
@@ -268,6 +340,16 @@ async def _run_agent_iteration(
         граф сообщает причину, а воркер решает, как она выглядит в истории.
         """
         nonlocal active_check
+        if isinstance(event, Stage):
+            if event.scope == "agent" and event.state == "RUNNING":
+                diagnostic_bind(stage=event.name, build_index=str(event.build_index or 0))
+            diagnostic_event(
+                "stage.updated",
+                stage_id=event.stage_id,
+                stage=event.name,
+                state=str(event.state),
+                duration_ms=event.duration_ms,
+            )
         if isinstance(event, Stage):
             if event.scope is StageScope.AGENT and event.name == "check":
                 active_check = event if event.state is StageState.RUNNING else None
@@ -308,6 +390,28 @@ async def _run_agent_iteration(
             )
 
     settings = LLMSettings.from_env()
+    if snapshot and snapshot.get("schema_version") == 2:
+        llm = snapshot["llm"]
+        settings = replace(
+            settings,
+            timeout_seconds=llm["timeout_seconds"],
+            max_attempts=snapshot["agent"]["build_attempts"],
+            structured_mode=llm["structured_mode"],
+            transport_retries=llm["transport_retries"],
+            transport_backoff_seconds=llm["transport_backoff_seconds"],
+            reasoning_effort=llm["configured_reasoning_effort"],
+            reasoning_supported=llm["reasoning_supported"],
+            max_output_tokens=llm.get("max_output_tokens"),
+            token_limit_parameter=llm.get("token_limit_parameter"),
+        )
+    owned_client = None
+    if snapshot and snapshot.get("schema_version") == 2:
+        owned_client = OpenAILLMClient(settings)
+        client = (
+            CapacityLLMClient(owned_client, sessionmaker, deadline_at)
+            if deadline_at
+            else owned_client
+        )
     limits = CycleLimits(
         build_attempts=settings.max_attempts,
         max_rebuilds=MAX_REBUILDS,
@@ -322,19 +426,39 @@ async def _run_agent_iteration(
     )
     logger.info("прогон %s: профиль генерации %s", identifier, generation.fingerprint())
 
-    iteration = await run_iteration(
-        client=client,
-        requirement_text=context.requirement_text,
-        check_property=check_property,
-        limits=limits,
-        on_model=on_model,
-        reasoning=reasoning,
-        emit_stage=emit_stage,
-        generation=generation,
-    )
+    trace = CallTrace((snapshot or {}).get("llm", {}).get("config_id"), stored_run.reasoning_info)
+    trace_marker = active_trace.set(trace)
+    try:
+        iteration = await run_iteration(
+            client=client,
+            requirement_text=context.requirement_text,
+            check_property=check_property,
+            limits=limits,
+            on_model=on_model,
+            reasoning=reasoning,
+            emit_stage=emit_stage,
+            generation=generation,
+        )
+    finally:
+        try:
+            if owned_client is not None:
+                await owned_client.aclose()
+        finally:
+            try:
+                if trace.rows:
+                    await save_llm_metrics(sessionmaker, context, trace.public_rows())
+            finally:
+                active_trace.reset(trace_marker)
 
     if artifacts:
         await save_artifact_rows(sessionmaker, context, list(artifacts.values()))
+    if storage_failed:
+        async with session_scope(sessionmaker) as session:
+            row = await session.get(Verification, identifier, with_for_update=True)
+            assert row is not None
+            row.reason_code = "STORAGE_UNAVAILABLE"
+        await _finalize_crashed(sessionmaker, identifier, "Обязательные артефакты не сохранены")
+        return str(VerificationStatus.ENGINE_ERROR)
     if iteration.result is not None:
         await save_result(sessionmaker, context, iteration.result, iteration.explanation)
 
@@ -374,7 +498,7 @@ async def check_behavior(ctx: dict[str, Any], verification_id: str) -> str:
     sessions = ctx[_SESSIONS_KEY]
     try:
         return await _run_cancellable(sessions, identifier, _check_and_save(ctx, identifier))
-    except CheckBehaviorError:
+    except (CheckBehaviorError, LeaseLostError):
         raise
     except (asyncio.CancelledError, TimeoutError):
         await _finalize_crashed(
@@ -386,6 +510,9 @@ async def check_behavior(ctx: dict[str, Any], verification_id: str) -> str:
     except Exception as error:
         await _finalize_crashed(sessions, identifier, f"проверка упала: {error!r}")
         raise
+    finally:
+        ownership.set(None)
+        diagnostic_context.set({})
 
 
 async def _check_and_save(ctx: dict[str, Any], identifier: uuid.UUID) -> str:
@@ -394,16 +521,68 @@ async def _check_and_save(ctx: dict[str, Any], identifier: uuid.UUID) -> str:
     checker: ModelChecker = ctx[_ENGINE_KEY]
     store: LocalArtifactStore = ctx[_STORE_KEY]
 
-    existing = await _check_run_is_pending(sessionmaker, identifier)
-    if existing is not None:
-        return existing
-
     try:
         run = await load_run_context(sessionmaker, identifier)
     except VerificationNotFoundError as missing:
         raise CheckBehaviorError(str(missing)) from missing
 
+    async with session_scope(sessionmaker) as session:
+        stored_run = await session.get(Verification, identifier)
+        assert stored_run is not None
+        snapshot = stored_run.run_config
+        expected_key = stored_run.input_key
+    if expected_key:
+        current = model_check_config_snapshot()
+        compatible = (
+            snapshot is not None
+            and snapshot.get("schema_version") == 2
+            and snapshot.get("model_schema") == current["model_schema"]
+            and all(
+                snapshot.get("engine", {}).get(key) == current["engine"][key]
+                for key in ("compiler", "parser", "version", "binary_sha256")
+            )
+        )
+        explanation_compatible = (
+            not snapshot
+            or not snapshot.get("explanation_enabled")
+            or (executable_snapshot(snapshot) and LLMSettings.from_env().is_configured)
+        )
+        if (
+            not compatible
+            or not explanation_compatible
+            or not await _engine_binary_available(EngineSettings.from_env())
+            or snapshot is None
+            or model_check_input_key(
+                project_id=run.project_id, model_version_id=run.model_version_id, snapshot=snapshot
+            )
+            != expected_key
+        ):
+            async with session_scope(sessionmaker) as session:
+                row = await session.get(Verification, identifier)
+                assert row is not None
+                row.reason_code = "CONFIGURATION_UNAVAILABLE"
+            await _finalize_crashed(
+                sessionmaker, identifier, "Сохранённая конфигурация TLC недоступна"
+            )
+            return str(VerificationStatus.ENGINE_ERROR)
+        engine_config = snapshot["engine"]
+        checker = ModelChecker(
+            replace(
+                EngineSettings.from_env(),
+                timeout_seconds=engine_config["timeout_seconds"],
+                state_limit=engine_config["state_limit"],
+                workers=engine_config["workers"],
+            )
+        )
+
     async def emit_core(stage: Stage) -> None:
+        diagnostic_event(
+            "stage.updated",
+            stage_id=stage.stage_id,
+            stage=stage.name,
+            state=str(stage.state),
+            duration_ms=stage.duration_ms,
+        )
         async with session_scope(sessionmaker) as session:
             if stage.state == StageState.RUNNING:
                 await _ensure_not_cancelled(session, identifier)
@@ -416,7 +595,56 @@ async def _check_and_save(ctx: dict[str, Any], identifier: uuid.UUID) -> str:
             )
 
     result = await _check_model(sessionmaker, checker, store, run, emit_core)
-    result, explanation = await _explain(ctx, run, result)
+    diagnostic_bind(stage="explain", build_index="0")
+    trace = CallTrace(
+        snapshot.get("llm", {}).get("config_id")
+        if expected_key and snapshot
+        else llm_config_id(LLMSettings.from_env())
+        if ctx.get(_LLM_KEY)
+        else None,
+        stored_run.reasoning_info,
+    )
+    marker = active_trace.set(trace)
+    explanation_ctx = dict(ctx)
+    owned_client = None
+    if expected_key:
+        # A keyed historical run must never silently use new worker defaults.
+        explanation_ctx[_LLM_KEY] = None
+        if (
+            snapshot
+            and snapshot.get("explanation_enabled")
+            and result.status == "PROPERTY_VIOLATED"
+        ):
+            saved = snapshot["llm"]
+            settings = replace(
+                LLMSettings.from_env(),
+                timeout_seconds=saved["timeout_seconds"],
+                max_attempts=snapshot["agent"]["explanation_attempts"],
+                structured_mode=saved["structured_mode"],
+                transport_retries=saved["transport_retries"],
+                transport_backoff_seconds=saved["transport_backoff_seconds"],
+                reasoning_effort=saved["configured_reasoning_effort"],
+                reasoning_supported=saved["reasoning_supported"],
+                max_output_tokens=saved.get("max_output_tokens"),
+                token_limit_parameter=saved.get("token_limit_parameter"),
+            )
+            owned_client = OpenAILLMClient(settings)
+            explanation_ctx[_LLM_KEY] = owned_client
+            explanation_ctx["explanation_attempts"] = settings.max_attempts
+    if explanation_ctx.get(_LLM_KEY) is not None and stored_run.deadline_at is not None:
+        explanation_ctx[_LLM_KEY] = CapacityLLMClient(
+            explanation_ctx[_LLM_KEY], sessionmaker, stored_run.deadline_at
+        )
+    try:
+        result, explanation = await _explain(explanation_ctx, run, result)
+    finally:
+        try:
+            if owned_client is not None:
+                await owned_client.aclose()
+            if trace.rows:
+                await save_llm_metrics(sessionmaker, run, trace.public_rows())
+        finally:
+            active_trace.reset(marker)
     try:
         await save_result(sessionmaker, run, result, explanation)
     except VerificationNotFoundError as missing:
@@ -451,9 +679,31 @@ async def _check_run_is_pending(
         if row.status != VerificationStatus.PENDING:
             logger.info("прогон %s пропущен: статус %s уже записан", verification_id, row.status)
             return str(row.status)
+        if row.deadline_at is not None and row.deadline_at <= datetime.now(UTC):
+            row.reason_code = "ANALYSIS_BUDGET_EXCEEDED"
+            await runs.save_result(
+                session,
+                row.id,
+                status="TIMEOUT",
+                engine=ENGINE_WHEN_CRASHED,
+                business_summary="Исчерпан общий бюджет времени анализа",
+            )
+            return "TIMEOUT"
         if row.execution_status != "QUEUED":
             raise CheckBehaviorError(f"прогон {verification_id} уже выполняется или отменяется")
         row.execution_status = "RUNNING"
+        row.attempt += 1
+        row.lease_token = uuid.uuid4()
+        row.lease_until = datetime.now(UTC) + timedelta(seconds=get_settings().worker_lease_seconds)
+        token = row.lease_token
+        diagnostic_bind(
+            request_id=str(row.request_id) if row.request_id else None,
+            project_id=str(row.project_id),
+            verification_id=str(row.id),
+            job_id=str(row.id),
+            attempt_id=str(token),
+        )
+        diagnostic_event("worker.claimed", attempt=row.attempt)
         row.started_at = datetime.now().astimezone()
         row.last_event_seq += 1
         session.add(
@@ -467,6 +717,7 @@ async def _check_run_is_pending(
                 occurred_at=row.started_at,
             )
         )
+    ownership.set((verification_id, token))
     return None
 
 
@@ -484,19 +735,43 @@ async def _ensure_not_cancelled(session: AsyncSession, verification_id: uuid.UUI
 async def _run_cancellable(
     sessionmaker: async_sessionmaker[AsyncSession],
     verification_id: uuid.UUID,
-    work: Any,
+    work: Coroutine[Any, Any, str],
 ) -> str:
     """Следить за запросом отмены, пока локальная задача выполняется."""
+    try:
+        existing = await _check_run_is_pending(sessionmaker, verification_id)
+    except BaseException:
+        work.close()
+        raise
+    if existing is not None:
+        work.close()
+        return existing
     task = asyncio.create_task(work)
+    last_heartbeat = asyncio.get_running_loop().time()
     try:
         while not task.done():
             await asyncio.wait({task}, timeout=0.5)
             if task.done():
                 break
             async with session_scope(sessionmaker) as session:
-                state = await session.scalar(
-                    select(Verification.execution_status).where(Verification.id == verification_id)
+                row = await session.get(Verification, verification_id)
+                assert row is not None
+                state: str | None = row.execution_status
+                budget_exceeded = row.deadline_at is not None and row.deadline_at <= datetime.now(
+                    UTC
                 )
+                now = asyncio.get_running_loop().time()
+                if now - last_heartbeat >= get_settings().worker_heartbeat_seconds:
+                    row.lease_until = datetime.now(UTC) + timedelta(
+                        seconds=get_settings().worker_lease_seconds
+                    )
+                    last_heartbeat = now
+            if budget_exceeded:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+                await _finish_budget(sessionmaker, verification_id)
+                return "TIMEOUT"
             if state == "CANCELLING":
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -507,15 +782,19 @@ async def _run_cancellable(
             state = await session.scalar(
                 select(Verification.execution_status).where(Verification.id == verification_id)
             )
+            saved_status = await session.scalar(
+                select(Verification.status).where(Verification.id == verification_id)
+            )
         if state == "CANCELLING":
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
             await _finish_cancelled(sessionmaker, verification_id)
             return "CANCELLED"
-        return await task
-    except asyncio.CancelledError:
+        task_result = await task
+        return saved_status if saved_status and saved_status != "PENDING" else task_result
+    except BaseException:
         task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
+        with contextlib.suppress(asyncio.CancelledError, Exception):
             await task
         raise
 
@@ -548,7 +827,7 @@ async def _finish_cancelled(
         )
         seen: set[str] = set()
         for event in events:
-            if event.stage_id in seen:
+            if event.stage_id is None or event.stage_id in seen:
                 continue
             seen.add(event.stage_id)
             snapshot = event.data.get("stage")
@@ -561,7 +840,9 @@ async def _finish_cancelled(
                     "finished_at": row.finished_at,
                     "duration_ms": max(
                         0, int((row.finished_at - stage.started_at).total_seconds() * 1000)
-                    ),
+                    )
+                    if stage.started_at is not None
+                    else None,
                     "reason_code": "CANCEL_REQUESTED",
                 }
             )
@@ -649,7 +930,7 @@ async def _check_model(
     checker: ModelChecker,
     store: LocalArtifactStore,
     run: RunContext,
-    emit_stage=None,
+    emit_stage: Callable[[Stage], Awaitable[None]] | None = None,
 ) -> VerificationResult:
     """Прогнать движок по каждому свойству, сохранить артефакты и свести результаты."""
     try:
@@ -661,10 +942,13 @@ async def _check_model(
             error_detail=f"документ модели не прошёл валидацию: {invalid}",
         )
 
-    outcomes = [
-        await checker.check(model, prop, emit_stage=emit_stage) for prop in model.properties
-    ]
-    stored = store.save_run(
+    outcomes = []
+    for prop in model.properties:
+        outcome = await checker.check(model, prop, emit_stage=emit_stage)
+        await save_property_result(sessionmaker, run, 0, prop.id, prop.description, outcome.result)
+        outcomes.append(outcome)
+    stored = await asyncio.to_thread(
+        store.save_run,
         str(run.verification_id),
         [
             RunArtifacts(
@@ -675,6 +959,9 @@ async def _check_model(
             )
             for prop, outcome in zip(model.properties, outcomes, strict=True)
         ],
+        project_id=run.project_id,
+        model_version_id=run.model_version_id,
+        build_index=0,
     )
     await save_artifact_rows(sessionmaker, run, stored)
     return combine([outcome.result for outcome in outcomes])
@@ -711,7 +998,7 @@ async def _explain(
             requirement_text=run.requirement_text,
             model=model,
             result=result,
-            attempts=LLMSettings.from_env().max_attempts,
+            attempts=ctx.get("explanation_attempts", LLMSettings.from_env().max_attempts),
         )
     except (LLMError, ValidationError) as error:
         logger.warning("объяснение контрпримера не получено, остаётся шаблон: %s", error)
@@ -734,8 +1021,6 @@ async def _sweep_pending(ctx: dict[str, Any]) -> int:
         Сколько прогонов потребовали вмешательства: перевставлены или завершены.
     """
     pool = ctx.get("redis")
-    if pool is None:
-        return 0
     sessions: async_sessionmaker[AsyncSession] = ctx[_SESSIONS_KEY]
 
     # Прогоны без активной задачи: их можно перевставить или закрыть.
@@ -756,7 +1041,14 @@ async def _sweep_pending(ctx: dict[str, Any]) -> int:
             await _finish_cancelled(sessions, row.id)
             handled += 1
     for row in await _pending_rows(sessions, horizon):
+        if row.deadline_at is not None and row.deadline_at <= datetime.now(UTC):
+            await _finish_budget(sessions, row.id)
+            handled += 1
+            continue
         job_id = str(row.id)
+        if row.lease_until is not None and row.lease_until <= datetime.now(UTC):
+            handled += await _finalize_stale(sessions, row)
+            continue
         job_status = await _job_status(pool, job_id)
         if job_status in (JobStatus.queued, JobStatus.in_progress, JobStatus.deferred):
             continue
@@ -766,7 +1058,14 @@ async def _sweep_pending(ctx: dict[str, Any]) -> int:
             handled += await _finalize_stale(sessions, row)
             continue
 
-        if await _push(pool, row):
+        async with session_scope(sessions) as session:
+            delivery = await session.get(RunDelivery, row.id)
+        try:
+            pushed = await _push(pool, row, delivery)
+        except Exception:
+            logger.warning("Delivery remains pending for verification %s", row.id)
+            continue
+        if pushed:
             handled += 1
             logger.info("прогон %s перевставлен: задача прогона %s", job_id, job_status)
 
@@ -795,14 +1094,18 @@ async def _job_status(pool: Any, job_id: str) -> JobStatus | None:
         return None
 
 
-async def _push(pool: Any, row: Verification) -> bool:
+async def _push(pool: Any, row: Verification, delivery: RunDelivery | None = None) -> bool:
     """Перевставить задачу прогона: агентная для строк без модели, движковая — с.
 
     Returns:
         ``True``, если arq создал новую задачу; ``False`` — задача уже стоит
         или выполняется, вмешательства не было.
     """
-    if row.model_version_id is None:
+    if delivery is not None:
+        job = await pool.enqueue_job(
+            delivery.task_name, str(row.id), _job_id=str(row.id), **delivery.payload
+        )
+    elif row.model_version_id is None or (row.run_config and "prompts" in row.run_config):
         job = await pool.enqueue_job(
             "run_analysis", str(row.id), _job_id=str(row.id), reasoning=row.reasoning
         )
@@ -835,6 +1138,10 @@ async def _finalize_stale(
         if pending is None:
             logger.info("прогон %s уже завершён, свип не трогает", row.id)
             return False
+        record = await session.get(Verification, row.id, with_for_update=True)
+        if record is None or record.status != VerificationStatus.PENDING:
+            return False
+        record.reason_code = "WORKER_LOST"
         await runs.save_result(
             session,
             row.id,
@@ -852,6 +1159,10 @@ async def _sweep_loop(ctx: dict[str, Any]) -> None:
     while True:
         try:
             await asyncio.sleep(_SWEEP_INTERVAL_SECONDS)
+            try:
+                await _report_worker(ctx)
+            except Exception as error:
+                diagnostic_failure("worker.health_report_failed", error)
             await _sweep_pending(ctx)
         except asyncio.CancelledError:
             raise
@@ -865,12 +1176,15 @@ async def startup(ctx: dict[str, Any]) -> None:
     Свип запускается фоново и перевставляет потерянные прогоны: его период и
     дедлайн зависят от ``job_timeout``, а не от типа задачи.
     """
+    logging.getLogger("instructor").setLevel(logging.CRITICAL)
     engine, sessionmaker = create_engine_and_sessionmaker()
     ctx["db_engine"] = engine
     ctx[_SESSIONS_KEY] = sessionmaker
     ctx[_ENGINE_KEY] = ModelChecker(EngineSettings.from_env())
-    ctx[_STORE_KEY] = LocalArtifactStore.from_env()
+    ctx[_STORE_KEY] = DurableArtifactStore.from_env()
     ctx[_LLM_KEY] = client_from_env() if LLMSettings.from_env().is_configured else None
+    ctx["worker_id"] = uuid.uuid4()
+    await _report_worker(ctx)
     ctx[_SWEEP_TASK_KEY] = asyncio.create_task(_sweep_loop(ctx))
     ctx["started"] = True
 
@@ -900,3 +1214,60 @@ class WorkerSettings:
     redis_settings = RedisSettings.from_dsn(REDIS_URL)
     max_jobs = 1
     job_timeout = 900
+
+
+async def _finish_budget(sessions: async_sessionmaker[AsyncSession], identifier: uuid.UUID) -> None:
+    """Use a separate finalization transaction after cancelling local work."""
+    async with session_scope(sessions) as session:
+        row = await session.get(Verification, identifier, with_for_update=True)
+        if row is not None and row.status == "PENDING":
+            row.reason_code = "ANALYSIS_BUDGET_EXCEEDED"
+            await runs.save_result(
+                session,
+                identifier,
+                status="TIMEOUT",
+                engine=ENGINE_WHEN_CRASHED,
+                business_summary="Исчерпан общий бюджет времени анализа",
+            )
+
+
+async def _engine_binary_available(settings: EngineSettings) -> bool:
+    """The executable JAR must match the binary identity used in the cache key."""
+
+    def matches() -> bool:
+        try:
+            with settings.jar.open("rb") as stream:
+                return hashlib.file_digest(stream, "sha256").hexdigest() == settings.binary_sha256
+        except OSError:
+            return False
+
+    return await asyncio.to_thread(matches)
+
+
+async def _report_worker(ctx: dict[str, Any]) -> None:
+    """Persist nonsecret worker capabilities for the protected operator endpoint."""
+    available = await _engine_binary_available(ctx[_ENGINE_KEY].settings)
+    try:
+        queue_available = (
+            bool(await asyncio.wait_for(ctx["redis"].ping(), 1)) if ctx.get("redis") else False
+        )
+    except Exception:
+        queue_available = False
+    payload = {
+        "tlc_binary_verified": available,
+        "llm_configured": LLMSettings.from_env().is_configured,
+        "queue_available": queue_available,
+    }
+    async with session_scope(ctx[_SESSIONS_KEY]) as session:
+        statement = insert(WorkerState).values(
+            id=ctx["worker_id"], updated_at=datetime.now(UTC), capabilities=payload
+        )
+        await session.execute(
+            statement.on_conflict_do_update(
+                index_elements=[WorkerState.id],
+                set_={
+                    "updated_at": statement.excluded.updated_at,
+                    "capabilities": statement.excluded.capabilities,
+                },
+            )
+        )

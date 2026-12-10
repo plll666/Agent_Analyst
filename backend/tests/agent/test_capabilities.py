@@ -101,7 +101,8 @@ async def test_model_without_reasoning_tokens_is_not_offered() -> None:
         settings(), client=_probe_client(lambda _r: _answer(0)), use_cache=False
     )
 
-    assert capability.available is False
+    assert capability.available is None
+    assert capability.state == "UNKNOWN"
 
 
 async def test_probe_failure_is_unknown_not_a_crash() -> None:

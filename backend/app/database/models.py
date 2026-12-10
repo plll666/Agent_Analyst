@@ -34,7 +34,7 @@ NAMING_CONVENTION = {
 
 VERIFICATION_STATUSES = tuple(str(status) for status in VerificationStatus)
 EXECUTION_STATUSES = tuple(str(state) for state in ExecutionStatus)
-IMPORT_FORMATS = ("txt", "docx")
+IMPORT_FORMATS = ("txt", "docx", "pdf")
 
 
 class Base(DeclarativeBase):
@@ -71,6 +71,30 @@ class Project(Base):
     __table_args__ = (Index("ix_projects_owner_id", "owner_id"),)
 
 
+class ProjectMember(Base):
+    __tablename__ = "project_members"
+    project_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), primary_key=True
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    role: Mapped[str] = mapped_column(String(10))
+    joined_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    __table_args__ = (CheckConstraint("role IN ('EDITOR', 'VIEWER')", name="member_role"),)
+
+
+class ProjectAction(Base):
+    __tablename__ = "project_actions"
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
+    actor_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"))
+    action: Mapped[str] = mapped_column(String(40))
+    entity_id: Mapped[uuid.UUID] = mapped_column()
+    occurred_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    __table_args__ = (Index("ix_project_actions_project_id", "project_id"),)
+
+
 class RequirementImport(Base):
     """Загруженный файл требования: извлечённый текст и фрагменты.
 
@@ -82,6 +106,8 @@ class RequirementImport(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
     project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id"))
+    page_count: Mapped[int | None] = mapped_column(Integer)
+    extraction_version: Mapped[str | None] = mapped_column(String(100))
     filename: Mapped[str] = mapped_column(String(255))
     format: Mapped[str] = mapped_column(String(8))
     size_bytes: Mapped[int] = mapped_column(BigInteger)
@@ -97,7 +123,7 @@ class RequirementImport(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     __table_args__ = (
-        CheckConstraint("format IN ('txt', 'docx')", name="ck_requirement_imports_format"),
+        CheckConstraint("format IN ('txt', 'docx', 'pdf')", name="ck_requirement_imports_format"),
         Index("ix_requirement_imports_project_created", "project_id", text("created_at DESC")),
     )
 
@@ -109,6 +135,10 @@ class Requirement(Base):
     project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id"))
     version: Mapped[int] = mapped_column(Integer)
     raw_text: Mapped[str] = mapped_column(Text)
+    parent_requirement_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("requirements.id"))
+    restored_from_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("requirements.id"))
+    origin: Mapped[str] = mapped_column(String(20), server_default=text("'UNKNOWN'"))
+    text_sha256: Mapped[str | None] = mapped_column(CHAR(64))
     paragraph_ref: Mapped[str | None] = mapped_column(String(64))
     is_current: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
     # Происхождение текста: из какого импорта подтверждён и менялся ли он
@@ -122,7 +152,16 @@ class Requirement(Base):
     created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
-    __table_args__ = (Index("ix_requirements_project_version", "project_id", text("version DESC")),)
+    __table_args__ = (
+        UniqueConstraint("project_id", "version"),
+        Index(
+            "ix_requirements_current",
+            "project_id",
+            unique=True,
+            postgresql_where=text("is_current"),
+        ),
+        Index("ix_requirements_project_version", "project_id", text("version DESC")),
+    )
 
 
 class ModelVersion(Base):
@@ -156,6 +195,10 @@ class Verification(Base):
     project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id"))
     model_version_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("model_versions.id"))
     requirement_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("requirements.id"))
+    request_id: Mapped[uuid.UUID | None] = mapped_column()
+    created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"))
+    cancel_requested_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"))
+    parent_verification_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("verifications.id"))
     status: Mapped[str] = mapped_column(String(32))
     property_id: Mapped[str | None] = mapped_column(String(32))
     engine: Mapped[str] = mapped_column(String(32))
@@ -164,18 +207,26 @@ class Verification(Base):
     statistics: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     related_requirements: Mapped[list[dict[str, Any]] | None] = mapped_column(JSONB)
     duration_ms: Mapped[int | None] = mapped_column(Integer)
+    attempt: Mapped[int] = mapped_column(Integer, server_default=text("0"))
+    lease_token: Mapped[uuid.UUID | None] = mapped_column()
+    deadline_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    reason_code: Mapped[str | None] = mapped_column(String(64))
     error_detail: Mapped[str | None] = mapped_column(Text)
     business_summary: Mapped[str] = mapped_column(Text)
     hypothesis: Mapped[str | None] = mapped_column(Text)
     question: Mapped[str | None] = mapped_column(Text)
     root_cause: Mapped[str | None] = mapped_column(String(32))
+    reasoning_info: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     reasoning: Mapped[bool | None] = mapped_column(Boolean)
     model_auto_edited: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
     # Состояние выполнения отдельно от логического результата: пока задача
     # стоит в очереди или работает, ``status = PENDING``, а ``execution_status``
     # показывает, что сейчас происходит (контракт спринта 3, раздел 4).
     execution_status: Mapped[str] = mapped_column(
-        String(16), server_default=text("'QUEUED'"), comment="QUEUED/RUNNING/CANCELLING/COMPLETED/FAILED/CANCELLED"
+        String(16),
+        server_default=text("'QUEUED'"),
+        comment="QUEUED/RUNNING/CANCELLING/COMPLETED/FAILED/CANCELLED",
     )
     input_key: Mapped[str | None] = mapped_column(
         String(71), comment="sha256:... зафиксированного входа; NULL у старых прогонов"
@@ -192,9 +243,7 @@ class Verification(Base):
             name="ck_verifications_status",
         ),
         CheckConstraint(
-            "execution_status IN ("
-            + ", ".join(f"'{s}'" for s in EXECUTION_STATUSES)
-            + ")",
+            "execution_status IN (" + ", ".join(f"'{s}'" for s in EXECUTION_STATUSES) + ")",
             name="ck_verifications_execution_status",
         ),
         CheckConstraint("model_auto_edited = false", name="ck_verifications_model_auto_edited"),
@@ -209,6 +258,8 @@ class Verification(Base):
         Index("ix_verifications_requirement_id", "requirement_id"),
         Index("ix_verifications_project_property", "project_id", "property_id"),
         Index("ix_verifications_project_input_key", "project_id", "input_key"),
+        Index("ix_verifications_execution_created", "execution_status", "created_at"),
+        Index("ix_verifications_deadline", "deadline_at"),
     )
 
 
@@ -247,6 +298,12 @@ class Artifact(Base):
     project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id"))
     model_version_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("model_versions.id"))
     verification_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("verifications.id"))
+    build_index: Mapped[int | None] = mapped_column(Integer)
+    property_id: Mapped[str | None] = mapped_column(String(64))
+    filename: Mapped[str | None] = mapped_column(String(255))
+    content_type: Mapped[str] = mapped_column(
+        String(100), server_default=text("'text/plain; charset=utf-8'")
+    )
     kind: Mapped[str] = mapped_column(String(32))
     storage_uri: Mapped[str] = mapped_column(Text)
     sha256: Mapped[str] = mapped_column(CHAR(64))
@@ -254,3 +311,93 @@ class Artifact(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     __table_args__ = (Index("ix_artifacts_project_kind", "project_id", "kind"),)
+
+
+class RunDelivery(Base):
+    __tablename__ = "run_deliveries"
+    verification_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("verifications.id", ondelete="CASCADE"), primary_key=True
+    )
+    task_name: Mapped[str] = mapped_column(String(32))
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class HttpOperation(Base):
+    __tablename__ = "http_operations"
+    project_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), primary_key=True
+    )
+    actor_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    operation: Mapped[str] = mapped_column(String(255), primary_key=True)
+    key: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    fingerprint: Mapped[str] = mapped_column(CHAR(64))
+    response: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    status_code: Mapped[int] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class LLMSlot(Base):
+    __tablename__ = "llm_slots"
+    slot: Mapped[int] = mapped_column(Integer, primary_key=True)
+    token: Mapped[uuid.UUID | None] = mapped_column()
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class WorkerState(Base):
+    __tablename__ = "worker_states"
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    capabilities: Mapped[dict[str, Any]] = mapped_column(JSONB)
+
+
+class PropertyResult(Base):
+    __tablename__ = "property_results"
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    verification_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("verifications.id", ondelete="CASCADE")
+    )
+    model_version_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("model_versions.id"))
+    build_index: Mapped[int] = mapped_column(Integer)
+    property_id: Mapped[str] = mapped_column(String(64))
+    description: Mapped[str | None] = mapped_column(Text)
+    result: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    explanation: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    __table_args__ = (
+        Index(
+            "ix_property_results_run_build_property",
+            "verification_id",
+            "build_index",
+            "property_id",
+        ),
+    )
+
+
+class ModelAudit(Base):
+    __tablename__ = "model_audits"
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    verification_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("verifications.id", ondelete="CASCADE")
+    )
+    model_version_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("model_versions.id"))
+    requirement_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("requirements.id"))
+    build_index: Mapped[int] = mapped_column(Integer)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    __table_args__ = (
+        UniqueConstraint("verification_id", "build_index", name="uq_model_audits_run_build"),
+    )
+
+
+class LLMCallMetric(Base):
+    __tablename__ = "llm_call_metrics"
+    call_id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    verification_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("verifications.id", ondelete="CASCADE")
+    )
+    build_index: Mapped[int] = mapped_column(Integer)
+    stage: Mapped[str] = mapped_column(String(16))
+    attempt: Mapped[int] = mapped_column(Integer)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    __table_args__ = (Index("ix_llm_metrics_run_started", "verification_id", "started_at"),)

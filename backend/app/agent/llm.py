@@ -38,7 +38,12 @@ from instructor.core.client import AsyncInstructor
 from instructor.core.exceptions import InstructorRetryException
 from pydantic import BaseModel
 
-from app.agent import tls  # noqa: F401 - подключает хранилище ОС до исходящих вызовов
+from app.agent import tls
+from app.agent.telemetry import active_trace
+from app.services.diagnostics import bind as diagnostic_bind
+from app.services.diagnostics import context as diagnostic_context
+from app.services.diagnostics import event as diagnostic_event
+from app.services.diagnostics import failure as diagnostic_failure
 from app.agent.budget import (
     AnalysisBudget,
     AnalysisBudgetExceededError,
@@ -150,6 +155,7 @@ class LLMSettings:
     configuration_version: str = "1"
     reasoning_adapter: str = "auto"
     max_output_tokens: int | None = None
+    token_limit_parameter: str | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> LLMSettings:
@@ -191,6 +197,7 @@ class LLMSettings:
             configuration_version=source.get("LLM_CONFIGURATION_VERSION", "1").strip() or "1",
             reasoning_adapter=source.get("LLM_REASONING_ADAPTER", "auto").strip().lower() or "auto",
             max_output_tokens=max_output_tokens,
+            token_limit_parameter=source.get("LLM_TOKEN_LIMIT_PARAMETER") or None,
         )
 
     @property
@@ -229,6 +236,7 @@ def llm_config_id(settings: LLMSettings) -> str:
         "transport_backoff_seconds": settings.transport_backoff_seconds,
         "max_attempts": settings.max_attempts,
         "max_output_tokens": settings.max_output_tokens,
+        "token_limit_parameter": settings.token_limit_parameter,
     }
     digest = hashlib.sha256(canonical_json(payload)).hexdigest()
     return f"sha256:{digest}"
@@ -288,10 +296,14 @@ class OpenAILLMClient:
             api_key=settings.api_key,
             timeout=settings.timeout_seconds,
             max_retries=0,
-            http_client=http_client,
+            http_client=http_client if http_client is not None else openai.DefaultAsyncHttpxClient(verify=tls.client_context()),
         )
         self._client: AsyncInstructor = from_openai(self._api, mode=mode)
         self._register_hooks()
+        self._client.on("completion:kwargs", _wire_started)
+        self._client.on("completion:response", _wire_response)
+        self._client.on("completion:error", _wire_failed)
+        self._client.on("parse:error", _wire_invalid)
 
     def _register_hooks(self) -> None:
         self._client.on("completion:kwargs", _on_completion_kwargs)
@@ -303,6 +315,33 @@ class OpenAILLMClient:
         await self._api.close()
 
     async def parse(
+        self,
+        response_model: type[ModelT],
+        *,
+        system: str,
+        user: str,
+        prompt_version: str,
+        attempts: int,
+        context: Mapping[str, Any] | None = None,
+        reasoning: bool | None = None,
+        reasoning_plan: ReasoningPlan | None = None,
+    ) -> ModelT:
+        """Run a typed provider call with correlated diagnostics and reasoning policy."""
+        marker = diagnostic_context.set({**diagnostic_context.get(), "prompt_version": prompt_version})
+        try:
+            return await self._parse_impl(
+                response_model, system=system, user=user, prompt_version=prompt_version,
+                attempts=attempts, context=context, reasoning=reasoning,
+                reasoning_plan=reasoning_plan,
+            )
+        except BaseException as error:
+            if trace := active_trace.get():
+                trace.failed("CALL_CANCELLED" if isinstance(error, asyncio.CancelledError) else "CALL_FAILED", cancelled=isinstance(error, asyncio.CancelledError))
+            raise
+        finally:
+            diagnostic_context.reset(marker)
+
+    async def _parse_impl(
         self,
         response_model: type[ModelT],
         *,
@@ -395,7 +434,7 @@ class OpenAILLMClient:
                     "extra_body": extra_body,
                 }
                 if token_decision.applied_param is not None:
-                    create_kwargs["max_tokens"] = token_decision.applied_param
+                    create_kwargs[self._settings.token_limit_parameter or "max_tokens"] = token_decision.applied_param
 
                 try:
                     coro = self._client.chat.completions.create_with_completion(**create_kwargs)
@@ -609,7 +648,7 @@ class OpenAILLMClient:
             delay = budget.clamp_sleep(delay)
         logger.warning(
             "llm: временный отказ провайдера (%s), повтор %s/%s через %.1f с",
-            error,
+            type(error).__name__,
             attempt + 1,
             self._settings.transport_retries,
             delay,
@@ -832,3 +871,41 @@ def _transport_failure_info(error: openai.OpenAIError) -> tuple[str, str]:
     ):
         return "rate_limit_429", REASON_RATE_LIMIT
     return "server_error_5xx", REASON_LLM_UNAVAILABLE
+
+
+def _wire_started(*_args: Any, **kwargs: Any) -> None:
+    """A fresh ID is allocated for each real provider attempt, including retries."""
+    diagnostic_bind(call_id=str(uuid.uuid4()))
+    if trace := active_trace.get():
+        trace.started(kwargs)
+    diagnostic_event("llm.started", dependency="llm", model=kwargs.get("model"))
+
+
+def _wire_response(completion: Any) -> None:
+    """Log only provider-supplied counters; missing usage remains null."""
+    if trace := active_trace.get():
+        trace.response(completion)
+    usage = getattr(completion, "usage", None)
+    details = getattr(usage, "completion_tokens_details", None)
+    diagnostic_event(
+        "llm.response",
+        dependency="llm",
+        input_tokens=getattr(usage, "prompt_tokens", None),
+        output_tokens=getattr(usage, "completion_tokens", None),
+        total_tokens=getattr(usage, "total_tokens", None),
+        reasoning_tokens=getattr(details, "reasoning_tokens", None),
+    )
+
+
+def _wire_failed(error: Exception, **_kwargs: Any) -> None:
+    """Never copy provider exception text or authentication headers into logs."""
+    if trace := active_trace.get():
+        trace.failed("PROVIDER_ERROR")
+    diagnostic_failure("llm.failed", error)
+
+
+def _wire_invalid(error: Exception, **_kwargs: Any) -> None:
+    """Link validation failures and subsequent retries to the actual call ID."""
+    if trace := active_trace.get():
+        trace.failed("RESPONSE_INVALID")
+    diagnostic_failure("llm.invalid_response", error)

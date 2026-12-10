@@ -5,6 +5,7 @@ from typing import Any
 
 from arq import create_pool
 from arq.connections import ArqRedis, RedisSettings
+from redis.exceptions import RedisError
 
 from app.config import get_settings
 
@@ -20,7 +21,15 @@ async def open_queue() -> None:
     """Подключиться к брокеру."""
     global _pool
     settings = get_settings()
-    _pool = await create_pool(RedisSettings.from_dsn(settings.redis_url))
+    redis_settings = RedisSettings.from_dsn(settings.redis_url)
+    redis_settings.conn_timeout = 1
+    redis_settings.conn_retries = 1
+    redis_settings.conn_retry_delay = 1
+    try:
+        _pool = await create_pool(redis_settings)
+    except (RedisError, OSError, TimeoutError):
+        logger.warning("Redis unavailable; persisted deliveries will be retried")
+        _pool = None
 
 
 async def close_queue() -> None:
@@ -38,6 +47,8 @@ async def enqueue_check(verification_id: str, **kwargs: Any) -> None:
     дубль задачи, поэтому потерянный воркером прогон можно перевставить.
     """
     if _pool is None:
+        await open_queue()
+    if _pool is None:
         raise RuntimeError("очередь не открыта: open_queue() не вызван")
     job = await _pool.enqueue_job(
         CHECK_BEHAVIOR, verification_id, _job_id=verification_id, **kwargs
@@ -52,6 +63,8 @@ async def enqueue_analysis(verification_id: str, **kwargs: Any) -> None:
     ``job_id`` равен идентификатору прогона: повторная постановка не создаст
     дубль задачи, поэтому потерянный воркером прогон можно перевставить.
     """
+    if _pool is None:
+        await open_queue()
     if _pool is None:
         raise RuntimeError("очередь не открыта: open_queue() не вызван")
     job = await _pool.enqueue_job(RUN_ANALYSIS, verification_id, _job_id=verification_id, **kwargs)

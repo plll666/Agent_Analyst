@@ -1,39 +1,16 @@
-"""Корневые сертификаты из хранилища ОС.
+"""Use OS trust roots for the LLM client without replacing process-wide SSL classes."""
 
-Корпоративные шлюзы и MITM-прокси подписывают HTTPS сертификатами корпоративного
-управляющего центра, которых нет в ``certifi``. Python-пакет ``truststore``
-умеет читать хранилище Windows, macOS и Linux, поэтому клиент LLM использует
-его вместо встроенного набора — иначе исходящий вызов к провайдеру падает с
-``CERTIFICATE_VERIFY_FAILED`` на машинах с корпоративным TLS.
-
-Модуль подключает хранилище ОС при импорте. Если пакета нет или хранилище не
-читается, работа продолжается на обычном ``certifi``.
-"""
-
-from __future__ import annotations
-
-import logging
-
-logger = logging.getLogger(__name__)
+import os
+import ssl
 
 
-def _inject() -> bool:
-    """Подключить хранилище ОС к ssl.
-
-    Returns:
-        ``True``, если хранилище ОС подключено, ``False`` — останется certifi.
-    """
+def client_context() -> ssl.SSLContext:
+    """Build a scoped context compatible with boto3 and explicit container CA bundles."""
     try:
         import truststore
     except ImportError:
-        return False
-    try:
-        truststore.inject_into_ssl()
-    except Exception as error:  # noqa: BLE001 - запасной путь обязателен
-        logger.warning("хранилище ОС не подключено: %s", error)
-        return False
-    return True
-
-
-_root_store = _inject()
-"""Признак подключения хранилища ОС; проверяется тестами."""
+        return ssl.create_default_context()
+    context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    if bundle := os.environ.get("SSL_CERT_FILE"):
+        context.load_verify_locations(cafile=bundle)
+    return context

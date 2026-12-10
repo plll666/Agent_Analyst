@@ -22,9 +22,23 @@ def _email(name: str) -> str:
     return f"{name}-{uuid.uuid4().hex}@example.com"
 
 
+@pytest.fixture(autouse=True)
+def isolated_storage(monkeypatch, tmp_path):
+    """Use explicit isolated local storage for HTTP unit integration tests."""
+    monkeypatch.setenv("STORAGE_BACKEND", "local")
+    monkeypatch.setenv("LLM_REASONING_SUPPORTED", "true")
+    monkeypatch.setenv("IMPORT_STORAGE_DIR", str(tmp_path))
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
+
+
 def _database_url() -> str:
-    """URL базы: ``TEST_DATABASE_URL``, иначе общий ``DATABASE_URL``."""
-    return os.environ.get("TEST_DATABASE_URL") or get_settings().database_url
+    """Require a dedicated database; never fall back to the application database."""
+    url = os.environ.get("TEST_DATABASE_URL")
+    if not url:
+        pytest.skip("Set TEST_DATABASE_URL to an isolated migrated test database")
+    return url
 
 
 def _probe_database(url: str) -> str:
@@ -135,7 +149,16 @@ async def client(
     # через Depends, поэтому app.dependency_overrides его не увидит.
     monkeypatch.setattr(analysis, "enqueue_check", record)
     monkeypatch.setattr(analysis, "enqueue_analysis", record)
-    app.dependency_overrides[get_session] = lambda: session
+
+    async def request_session():
+        try:
+            yield session
+            await session.commit()
+        except BaseException:
+            await session.rollback()
+            raise
+
+    app.dependency_overrides[get_session] = request_session
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as http_client:
         yield http_client

@@ -19,7 +19,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.database.models import Artifact, ModelVersion, Requirement, Verification
-from app.database.session import session_scope
+from app.domain.audit import AuditReport
 from app.domain.behavioral_model import BehavioralModel, schema_hash
 from app.domain.verification import (
     RelatedRequirement,
@@ -28,6 +28,7 @@ from app.domain.verification import (
 )
 from app.repositories import runs
 from app.worker.artifacts import StoredArtifact
+from app.worker.leases import session_scope
 
 
 class VerificationNotFoundError(LookupError):
@@ -67,6 +68,79 @@ class AnalysisContext:
 
 
 RunLike = RunContext | AnalysisContext
+
+
+async def save_audited_model(
+    sessions: async_sessionmaker[AsyncSession],
+    context: AnalysisContext,
+    model: BehavioralModel,
+    build_index: int,
+    report: AuditReport,
+) -> uuid.UUID:
+    """Atomically retain a report and its own model, including rejected builds.
+
+    This is the persistence boundary for the Agent audit producer. It never
+    invents a semantic audit from the deterministic gate or attaches a rejected
+    model to the run's checked model. Duplicate delivery must match the original.
+    """
+    from app.database.models import ModelAudit
+
+    if build_index < 0 or context.requirement_id is None:
+        raise ValueError("Audit requires an exact source requirement and build index")
+    document = model.model_dump(mode="json")
+    async with session_scope(sessions) as session:
+        run = await session.get(Verification, context.verification_id, with_for_update=True)
+        source = await session.get(Requirement, context.requirement_id)
+        if (
+            run is None
+            or source is None
+            or run.project_id != context.project_id
+            or source.project_id != context.project_id
+            or run.requirement_id != source.id
+        ):
+            raise ValueError("Audit source does not belong to the run")
+        checked = report.checked(source.raw_text, model)
+        payload = checked.model_dump(mode="json")
+        if checked.status == "ERROR":
+            payload["error_detail"] = "Семантический аудит не завершён"
+        existing = await session.scalar(
+            select(ModelAudit).where(
+                ModelAudit.verification_id == run.id, ModelAudit.build_index == build_index
+            )
+        )
+        if existing is not None:
+            saved_model = await session.get(ModelVersion, existing.model_version_id)
+            if (
+                existing.payload != payload
+                or saved_model is None
+                or saved_model.document != document
+            ):
+                raise ValueError("An immutable model audit already exists for this build")
+            return existing.model_version_id
+        record = await runs.create_next_model_version(
+            session,
+            context.project_id,
+            source="agent",
+            document=document,
+            schema_hash=schema_hash(document),
+            validation_status="VALID" if checked.status == "PASSED" else "INVALID",
+            validation_errors=[finding.message for finding in checked.findings],
+            requirement_id=source.id,
+            parent_version_id=context.parent_model_version_id,
+        )
+        if record is None:
+            raise VerificationNotFoundError("Audit project is unavailable")
+        session.add(
+            ModelAudit(
+                id=uuid.uuid5(run.id, f"audit/{build_index}"),
+                verification_id=run.id,
+                model_version_id=record.id,
+                requirement_id=source.id,
+                build_index=build_index,
+                payload=payload,
+            )
+        )
+        return record.id
 
 
 async def load_analysis_context(
@@ -309,9 +383,12 @@ async def save_artifact_rows(
         session.add_all(
             [
                 Artifact(
-                    id=uuid.uuid4(),
+                    id=artifact.id or uuid.uuid4(),
                     project_id=run.project_id,
-                    model_version_id=run.model_version_id,
+                    model_version_id=artifact.model_version_id or run.model_version_id,
+                    build_index=artifact.build_index,
+                    property_id=artifact.property_id,
+                    filename=artifact.filename,
                     verification_id=run.verification_id,
                     kind=artifact.kind,
                     storage_uri=artifact.storage_uri,
@@ -377,3 +454,65 @@ def _jsonable(value: Any) -> Any:
     if value is None:
         return None
     return value.model_dump(mode="json")
+
+
+async def save_property_result(
+    sessions: async_sessionmaker[AsyncSession],
+    run: RunLike,
+    build_index: int,
+    property_id: str,
+    description: str | None,
+    result: VerificationResult,
+) -> None:
+    """Publish a property result only under the current worker lease and exact model ID."""
+    from sqlalchemy.dialects.postgresql import insert
+
+    from app.database.models import PropertyResult
+
+    if run.model_version_id is None:
+        raise ValueError("Property result requires the checked model identity")
+    identifier = uuid.uuid5(
+        run.verification_id, f"{run.model_version_id}/{build_index}/{property_id}"
+    )
+    async with session_scope(sessions) as session:
+        await session.execute(
+            insert(PropertyResult)
+            .values(
+                id=identifier,
+                verification_id=run.verification_id,
+                model_version_id=run.model_version_id,
+                build_index=build_index,
+                property_id=property_id,
+                description=description,
+                result=result.model_dump(mode="json"),
+                explanation=None,
+            )
+            .on_conflict_do_nothing()
+        )
+
+
+async def save_llm_metrics(
+    sessions: async_sessionmaker[AsyncSession], run: RunLike, rows: list[dict[str, Any]]
+) -> None:
+    """Persist actual attempt observations under the worker's fencing token."""
+    from datetime import datetime
+
+    from sqlalchemy.dialects.postgresql import insert
+
+    from app.database.models import LLMCallMetric
+
+    async with session_scope(sessions) as session:
+        for row in rows:
+            await session.execute(
+                insert(LLMCallMetric)
+                .values(
+                    call_id=uuid.UUID(row["call_id"]),
+                    verification_id=run.verification_id,
+                    build_index=row["build_index"],
+                    stage=row["stage"],
+                    attempt=row["attempt"],
+                    started_at=datetime.fromisoformat(row["started_at"]),
+                    payload=row,
+                )
+                .on_conflict_do_nothing()
+            )

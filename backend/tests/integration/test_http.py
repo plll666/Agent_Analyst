@@ -17,6 +17,7 @@ from app.repositories import runs, users
 from tests.integration.conftest import case_document
 
 pytestmark = pytest.mark.integration
+_RUN_SUFFIX = uuid.uuid4().hex
 
 
 async def _new_project(client: httpx.AsyncClient, name: str = "Чек-лист") -> dict[str, Any]:
@@ -27,9 +28,12 @@ async def _new_project(client: httpx.AsyncClient, name: str = "Чек-лист")
 
 
 async def _new_requirement(client: httpx.AsyncClient, project_id: str) -> dict[str, Any]:
+    versions = (await client.get(f"/api/projects/{project_id}/requirements")).json()["items"]
+    base_id = versions[0]["id"] if versions else None
+    raw_text = "Проверка воспроизводима" + (f" {len(versions) + 1}" if versions else "")
     response = await client.post(
         f"/api/projects/{project_id}/requirements",
-        json={"raw_text": "Проверка воспроизводима"},
+        json={"raw_text": raw_text, "base_requirement_id": base_id},
     )
     assert response.status_code == 201, response.text
     created: dict[str, Any] = response.json()
@@ -46,12 +50,16 @@ def _code(response: httpx.Response) -> str:
 async def test_register_returns_user_without_password_material(client: httpx.AsyncClient) -> None:
     response = await client.post(
         "/api/auth/register",
-        json={"email": "anna@example.com", "password": "correct-horse", "display_name": "Анна"},
+        json={
+            "email": f"anna-{_RUN_SUFFIX}@example.com",
+            "password": "correct-horse",
+            "display_name": "Анна",
+        },
     )
 
     assert response.status_code == 201, response.text
     body = response.json()
-    assert body["email"] == "anna@example.com"
+    assert body["email"] == f"anna-{_RUN_SUFFIX}@example.com"
     assert body["display_name"] == "Анна"
     assert "password" not in body
     assert "password_hash" not in body
@@ -60,7 +68,7 @@ async def test_register_returns_user_without_password_material(client: httpx.Asy
 async def test_register_sets_hardened_session_cookie(client: httpx.AsyncClient) -> None:
     response = await client.post(
         "/api/auth/register",
-        json={"email": "cookie@example.com", "password": "correct-horse"},
+        json={"email": f"cookie-{_RUN_SUFFIX}@example.com", "password": "correct-horse"},
     )
 
     cookie = response.headers["set-cookie"].lower()
@@ -72,7 +80,7 @@ async def test_register_sets_hardened_session_cookie(client: httpx.AsyncClient) 
 
 
 async def test_register_rejects_taken_email(client: httpx.AsyncClient) -> None:
-    payload = {"email": "taken@example.com", "password": "correct-horse"}
+    payload = {"email": f"taken-{_RUN_SUFFIX}@example.com", "password": "correct-horse"}
     assert (await client.post("/api/auth/register", json=payload)).status_code == 201
 
     second = await client.post("/api/auth/register", json=payload)
@@ -85,7 +93,7 @@ async def test_concurrent_registration_of_same_email_returns_conflict(
     client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Гонка: единственный барьер — уникальный индекс."""
-    payload = {"email": "race@example.com", "password": "correct-horse"}
+    payload = {"email": f"race-{_RUN_SUFFIX}@example.com", "password": "correct-horse"}
     assert (await client.post("/api/auth/register", json=payload)).status_code == 201
 
     async def always_free(_session: AsyncSession, _email: str) -> None:
@@ -102,12 +110,13 @@ async def test_concurrent_registration_of_same_email_returns_conflict(
 async def test_login_accepts_own_credentials(client: httpx.AsyncClient) -> None:
     await client.post(
         "/api/auth/register",
-        json={"email": "in@example.com", "password": "correct-horse"},
+        json={"email": f"in-{_RUN_SUFFIX}@example.com", "password": "correct-horse"},
     )
     await client.post("/api/auth/logout")
 
     response = await client.post(
-        "/api/auth/login", json={"email": "in@example.com", "password": "correct-horse"}
+        "/api/auth/login",
+        json={"email": f"in-{_RUN_SUFFIX}@example.com", "password": "correct-horse"},
     )
 
     assert response.status_code == 200, response.text
@@ -120,15 +129,17 @@ async def test_login_failure_does_not_reveal_whether_email_exists(
 ) -> None:
     await client.post(
         "/api/auth/register",
-        json={"email": "known@example.com", "password": "correct-horse"},
+        json={"email": f"known-{_RUN_SUFFIX}@example.com", "password": "correct-horse"},
     )
     await client.post("/api/auth/logout")
 
     wrong_password = await client.post(
-        "/api/auth/login", json={"email": "known@example.com", "password": "wrong-password"}
+        "/api/auth/login",
+        json={"email": f"known-{_RUN_SUFFIX}@example.com", "password": "wrong-password"},
     )
     unknown_email = await client.post(
-        "/api/auth/login", json={"email": "ghost@example.com", "password": "correct-horse"}
+        "/api/auth/login",
+        json={"email": f"ghost-{_RUN_SUFFIX}@example.com", "password": "correct-horse"},
     )
 
     assert wrong_password.status_code == 401
@@ -142,7 +153,7 @@ async def test_unknown_email_still_spends_time_on_password_check(
     """Несуществующий email не должен проверяться быстрее существующего."""
     await client.post(
         "/api/auth/register",
-        json={"email": "timing@example.com", "password": "correct-horse"},
+        json={"email": f"timing-{_RUN_SUFFIX}@example.com", "password": "correct-horse"},
     )
     checked: list[tuple[str, str]] = []
     original = verify_password
@@ -153,8 +164,12 @@ async def test_unknown_email_still_spends_time_on_password_check(
 
     monkeypatch.setattr(auth, "verify_password", spy)
 
-    await client.post("/api/auth/login", json={"email": "timing@example.com", "password": "wrong"})
-    await client.post("/api/auth/login", json={"email": "ghost@example.com", "password": "any"})
+    await client.post(
+        "/api/auth/login", json={"email": f"timing-{_RUN_SUFFIX}@example.com", "password": "wrong"}
+    )
+    await client.post(
+        "/api/auth/login", json={"email": f"ghost-{_RUN_SUFFIX}@example.com", "password": "any"}
+    )
 
     assert len(checked) == 2, "пароль не проверен ни для одной из веток"
     assert checked[1][1] == PASSWORD_DUMMY_HASH
@@ -261,7 +276,8 @@ async def test_requirement_versions_are_appended_and_ordered(
         f"/api/projects/{project['id']}/requirements", json={"raw_text": "первая"}
     )
     second = await registered.post(
-        f"/api/projects/{project['id']}/requirements", json={"raw_text": "вторая"}
+        f"/api/projects/{project['id']}/requirements",
+        json={"raw_text": "вторая", "base_requirement_id": first.json()["id"]},
     )
     assert first.status_code == second.status_code == 201
     assert first.json()["version"] == 1
@@ -446,7 +462,8 @@ async def test_unknown_route_keeps_error_envelope(registered: httpx.AsyncClient)
     response = await registered.get("/api/nope")
 
     assert response.status_code == 404
-    assert set(response.json()["detail"]) == {"code", "message"}
+    assert set(response.json()["detail"]) == {"code", "message", "request_id"}
+    assert response.json()["detail"]["request_id"] == response.headers["x-request-id"]
 
 
 async def test_unknown_project_id_must_be_uuid(registered: httpx.AsyncClient) -> None:
@@ -470,7 +487,10 @@ async def test_short_password_is_rejected_by_shared_constant(client: httpx.Async
     """Правило длины живёт в ``auth.MIN_PASSWORD_LENGTH``."""
     response = await client.post(
         "/api/auth/register",
-        json={"email": "short@example.com", "password": "x" * (MIN_PASSWORD_LENGTH - 1)},
+        json={
+            "email": f"short-{_RUN_SUFFIX}@example.com",
+            "password": "x" * (MIN_PASSWORD_LENGTH - 1),
+        },
     )
 
     assert response.status_code == 422
@@ -482,7 +502,7 @@ async def test_password_of_exactly_minimum_length_is_accepted(
 ) -> None:
     response = await client.post(
         "/api/auth/register",
-        json={"email": "exact@example.com", "password": "x" * MIN_PASSWORD_LENGTH},
+        json={"email": f"exact-{_RUN_SUFFIX}@example.com", "password": "x" * MIN_PASSWORD_LENGTH},
     )
 
     assert response.status_code == 201, response.text

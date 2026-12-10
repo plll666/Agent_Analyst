@@ -468,3 +468,121 @@ def test_llm_config_id_ignores_api_key_and_changes_on_version() -> None:
     assert base == rotated
     assert base != re_versioned
     assert base != changed_adapter
+
+
+async def test_explicit_output_token_limit_is_sent() -> None:
+    captured = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content))
+        return _completion('{"value": 42}')
+
+    client = _client(handler, max_output_tokens=123, token_limit_parameter="max_tokens")
+    try:
+        answer = await client.parse(
+            Answer, system="Test", user="Test", prompt_version="test", attempts=1
+        )
+        assert answer.value == 42
+        assert captured[0]["max_tokens"] == 123
+    finally:
+        await client.aclose()
+
+
+async def test_each_provider_retry_has_safe_correlated_call_id(caplog) -> None:
+    import uuid
+
+    from app.services.diagnostics import context as diagnostic_context
+
+    sent = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return _completion("invalid-json" if len(sent) == 1 else '{"value": 42}')
+
+    client = _client(handler)
+    run_id = str(uuid.uuid4())
+    marker = diagnostic_context.set({"verification_id": run_id, "request_id": str(uuid.uuid4())})
+    try:
+        with caplog.at_level(logging.INFO, logger="app.diagnostics"):
+            answer = await client.parse(
+                Answer,
+                system="private-system-marker",
+                user="private-text-marker",
+                prompt_version="fixture-version",
+                attempts=2,
+            )
+        assert answer.value == 42
+        records = [
+            json.loads(record.message)
+            for record in caplog.records
+            if record.name == "app.diagnostics"
+        ]
+        started = [record for record in records if record["event"] == "llm.started"]
+        assert len(started) == len(sent) == 2
+        assert len({record["call_id"] for record in started}) == 2
+        assert all(record["verification_id"] == run_id for record in records)
+        assert all(record["prompt_version"] == "fixture-version" for record in records)
+        assert any(
+            record["event"] == "llm.invalid_response" and record["call_id"] == started[0]["call_id"]
+            for record in records
+        )
+        serialized = json.dumps(records)
+        assert "private-system-marker" not in serialized and "private-text-marker" not in serialized
+        assert "call_id" not in diagnostic_context.get()
+    finally:
+        diagnostic_context.reset(marker)
+        await client.aclose()
+
+
+async def test_actual_attempt_metrics_preserve_unknown_usage() -> None:
+    from app.agent.telemetry import CallTrace, active_trace
+    from app.services.diagnostics import context as diagnostic_context
+
+    requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return _completion("invalid-json" if len(requests) == 1 else '{"value": 42}')
+
+    trace = CallTrace(
+        "sha256:fixture",
+        {
+            "requested": True,
+            "effective_mode": "ON",
+            "capability_state": "SUPPORTED",
+            "confirmation": "UNKNOWN",
+            "provider_parameters": {},
+        },
+    )
+    marker = active_trace.set(trace)
+    diagnostic_marker = diagnostic_context.set({"stage": "build", "build_index": "2"})
+    client = _client(handler)
+    try:
+        await client.parse(
+            Answer,
+            system="private-prompt",
+            user="private-requirement",
+            prompt_version="fixture",
+            attempts=2,
+            reasoning=True,
+        )
+        rows = trace.public_rows()
+        assert len(rows) == len(requests) == 2
+        assert [row["attempt"] for row in rows] == [1, 2]
+        assert [row["outcome"] for row in rows] == ["FAILED", "SUCCEEDED"]
+        assert rows[0]["retry_reason"] == "RESPONSE_INVALID"
+        assert len({row["call_id"] for row in rows}) == 2
+        assert all(row["build_index"] == 2 and row["stage"] == "build" for row in rows)
+        assert all(row["input_tokens"] is None and row["reasoning_tokens"] is None for row in rows)
+        assert all(row["reasoning_info"]["confirmation"] == "UNKNOWN" for row in rows)
+        assert all(
+            row["reasoning_info"]["provider_parameters"] == {"reasoning_effort": "high"}
+            for row in rows
+        )
+        data = json.dumps(rows)
+        assert "private-prompt" not in data and "private-requirement" not in data
+        assert "_started" not in data
+    finally:
+        active_trace.reset(marker)
+        diagnostic_context.reset(diagnostic_marker)
+        await client.aclose()

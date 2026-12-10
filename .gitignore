@@ -24,3 +24,5 @@ logs/
 var/
 backend/data/
 *.log
+
+.test-artifacts/

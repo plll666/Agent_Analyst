@@ -23,6 +23,7 @@ from typing import Any
 
 import httpx
 
+from app.agent import tls
 from app.agent.llm import LLMSettings, llm_config_id
 from app.agent.reasoning import (
     ReasoningCapabilityState,
@@ -164,17 +165,17 @@ async def detect_reasoning(
             return capability
 
     own_client = client is None
-    http = client or httpx.AsyncClient(timeout=min(10.0, settings.timeout_seconds))
+    http = client or httpx.AsyncClient(timeout=min(10.0, settings.timeout_seconds), verify=tls.client_context())
     checked_at = datetime.now(UTC)
     try:
         capability = await _probe(http, settings, cfg_id, checked_at)
     except Exception as error:  # noqa: BLE001 - проба не должна ломать запуск анализа
-        logger.warning("llm: не удалось проверить поддержку рассуждений: %s", error)
+        logger.warning("llm: reasoning probe failed: %s", type(error).__name__)
         capability = ReasoningCapability(
             None,
             always_on=False,
             source="probe_failed",
-            detail=f"проверка не удалась: {error}",
+            detail="Проверка поддержки временно недоступна",
             state=ReasoningCapabilityState.UNKNOWN,
             config_id=cfg_id,
             checked_at=checked_at,

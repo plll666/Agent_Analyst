@@ -1,6 +1,7 @@
 """Контракты импорта, повторного запуска и отмены на настоящей БД."""
 
 import io
+import hashlib
 import uuid
 
 import httpx
@@ -9,6 +10,8 @@ from docx import Document
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.repositories import runs
+from app.database.models import Artifact, Verification
+from tests.integration.conftest import case_document
 
 pytestmark = pytest.mark.integration
 
@@ -24,7 +27,7 @@ async def test_txt_import_confirmation_and_error(registered: httpx.AsyncClient) 
     base = f"/api/projects/{project_id}"
     capabilities = await registered.get(f"{base}/requirement-imports/capabilities")
     assert capabilities.status_code == 200
-    assert capabilities.json()["formats"] == ["txt", "docx"]
+    assert capabilities.json()["formats"] == ["txt", "docx", "pdf"]
 
     uploaded = await registered.post(
         f"{base}/requirement-imports",
@@ -82,6 +85,7 @@ async def test_reuse_force_and_cancel(
     session: AsyncSession,
     enqueued: list[str],
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
 ) -> None:
     monkeypatch.setenv("LLM_BASE_URL", "https://llm.example/v1")
     monkeypatch.setenv("LLM_API_KEY", "key")
@@ -110,6 +114,35 @@ async def test_reuse_force_and_cancel(
         property_id="P1",
         business_summary="Проверено",
     )
+    model = await runs.create_model_version(
+        session,
+        uuid.UUID(project_id),
+        version=1,
+        source="agent",
+        document=case_document(),
+        schema_hash="a" * 64,
+        validation_status="VALID",
+        requirement_id=uuid.UUID(requirement.json()["id"]),
+    )
+    record = await session.get(Verification, uuid.UUID(first_id))
+    record.model_version_id = model.id
+    for kind in ("tla_spec", "tlc_config", "tlc_output"):
+        path = tmp_path / kind
+        path.write_bytes(b"Artifact")
+        session.add(
+            Artifact(
+                id=uuid.uuid4(),
+                project_id=uuid.UUID(project_id),
+                verification_id=record.id,
+                model_version_id=model.id,
+                build_index=0,
+                property_id="P1",
+                kind=kind,
+                storage_uri=str(path),
+                sha256=hashlib.sha256(b"Artifact").hexdigest(),
+                size_bytes=8,
+            )
+        )
     await session.commit()
     reused = await registered.post(f"{base}/analyses", json={})
     assert reused.status_code == 200
@@ -121,6 +154,9 @@ async def test_reuse_force_and_cancel(
     assert forced.status_code == 201
     assert forced.json()["id"] != first_id
     assert forced.json()["submission"]["mode"] == "CREATED"
+    active = await registered.post(f"{base}/analyses", json={})
+    assert active.json()["id"] == forced.json()["id"]
+    assert active.json()["submission"]["mode"] == "IN_PROGRESS"
 
     cancelled = await registered.post(f"{base}/analyses/{forced.json()['id']}/cancel")
     assert cancelled.status_code == 200
@@ -129,3 +165,8 @@ async def test_reuse_force_and_cancel(
     events = await registered.get(f"{base}/verifications/{forced.json()['id']}/events")
     assert events.status_code == 200
     assert events.json()["items"][-1]["type"] == "run.finished"
+
+    (tmp_path / "tla_spec").unlink()
+    missing = await registered.post(f"{base}/analyses", json={})
+    assert missing.status_code == 201
+    assert missing.json()["submission"]["mode"] == "CREATED"
