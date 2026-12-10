@@ -8,6 +8,7 @@ import { AnalysisPage } from '../pages/AnalysisPage'
 import { LoginPage } from '../pages/LoginPage'
 import { NotFoundPage } from '../pages/NotFoundPage'
 import { ProjectPage } from '../pages/ProjectPage'
+import { ProjectMembersPage } from '../pages/ProjectMembersPage'
 import { ProfilePage } from '../pages/ProfilePage'
 import { ProjectsPage } from '../pages/ProjectsPage'
 import { RegisterPage } from '../pages/RegisterPage'
@@ -27,6 +28,7 @@ export function AppRoutes() {
             <Route path="/projects" element={<ProjectsPage />} />
             <Route path="/projects/:projectId" element={<ProjectPage />} />
             <Route path="/projects/:projectId/analysis" element={<AnalysisPage />} />
+            <Route path="/projects/:projectId/members" element={<ProjectMembersPage />} />
             <Route path="/profile" element={<ProfilePage />} />
           </Route>
         </Route>

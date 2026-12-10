@@ -12,6 +12,29 @@ export interface Project {
   description: string | null
   created_at: string
   updated_at: string
+  owner_id?: string | null
+  my_role?: 'OWNER' | 'EDITOR' | 'VIEWER'
+  current_requirement_id?: string | null
+  permissions?: ProjectPermissions
+  feature_capabilities?: { process_graph: boolean; fix_proposals: boolean }
+}
+
+export interface ProjectPermissions {
+  read: boolean
+  edit_project: boolean
+  manage_members: boolean
+  edit_requirements: boolean
+  run_analysis: boolean
+  cancel_analysis: boolean
+  download_files: boolean
+}
+
+export interface ProjectMember {
+  user_id: string
+  email: string
+  display_name: string | null
+  role: 'OWNER' | 'EDITOR' | 'VIEWER'
+  joined_at: string | null
 }
 
 export interface Requirement {
@@ -24,6 +47,11 @@ export interface Requirement {
   source_import_id?: string | null
   source_modified?: boolean
   fragments?: RequirementFragment[]
+  created_by?: { id: string; display_name: string | null } | null
+  parent_requirement_id?: string | null
+  origin?: 'MANUAL' | 'IMPORT' | 'CLARIFICATION' | 'RESTORE' | 'AGENT_FIX' | 'UNKNOWN'
+  restored_from_id?: string | null
+  text_sha256?: string
 }
 
 export interface RequirementFragment {
@@ -32,26 +60,30 @@ export interface RequirementFragment {
   start: number
   end: number
   source_locator: string | null
+  page_number?: number | null
 }
 
 export interface RequirementImport {
   id: string
   project_id: string
   filename: string
-  format: 'txt' | 'docx'
+  format: 'txt' | 'docx' | 'pdf'
   size_bytes: number
   sha256: string
   raw_text: string
   fragments: RequirementFragment[]
-  warnings: { code: string; message: string }[]
+  warnings: { code: string; message: string; pages?: number[] }[]
   created_at: string
+  page_count?: number | null
+  extraction_version?: string
 }
 
 export interface RequirementImportCapabilities {
-  formats: ('txt' | 'docx')[]
+  formats: ('txt' | 'docx' | 'pdf')[]
   max_file_bytes: number
   max_text_chars: number
   txt_encoding: string
+  pdf?: { text_layer_only: boolean; max_pages: number; timeout_seconds: number }
 }
 
 export interface Collection<T> {
@@ -85,6 +117,29 @@ export interface ProjectPatch {
 export interface RequirementPayload {
   raw_text: string
   source_import_id?: string | null
+  base_requirement_id?: string | null
+}
+
+export interface Artifact {
+  id: string
+  verification_id: string
+  model_version_id: string | null
+  build_index: number | null
+  property_id: string | null
+  kind: 'tla_spec' | 'tlc_config' | 'tlc_output'
+  filename: string
+  content_type: string
+  size_bytes: number
+  sha256: string
+  created_at: string
+  availability: 'AVAILABLE' | 'MISSING' | 'UNKNOWN'
+}
+
+export interface ArtifactContent {
+  artifact_id: string
+  text: string
+  truncated: boolean
+  preview_limit_bytes: number
 }
 
 export const API_ERROR_CODES = {
@@ -324,15 +379,38 @@ export interface Verification {
   finished_at?: string | null
   last_event_seq?: number
   active_stages?: AnalysisStage[]
+  created_by?: { id: string; display_name: string | null } | null
+  freshness?: {
+    requirement: 'CURRENT' | 'PREVIOUS' | 'UNKNOWN'
+    configuration: 'MATCH' | 'DIFFERENT' | 'UNKNOWN'
+    current_requirement_id: string | null
+  }
+  reasoning_info?: {
+    requested: boolean | null
+    effective_mode: 'ON' | 'OFF' | 'PROVIDER_DEFAULT'
+    capability_state: string
+    confirmation: 'CONFIRMED' | 'UNKNOWN' | 'NOT_APPLICABLE'
+    provider_parameters: Record<string, unknown>
+  } | null
+  report_capabilities?: {
+    property_results: boolean
+    coverage_audit: boolean
+    llm_metrics: boolean
+  }
+  reason_code?: string | null
 }
 
 export interface LlmCapabilities {
   model: string
+  config_id?: string
   reasoning: {
     available: boolean | null
     always_on: boolean
     source: string
     detail: string | null
+    state?: 'SUPPORTED' | 'ALWAYS_ON' | 'UNSUPPORTED' | 'UNKNOWN' | 'UNCONFIGURED'
+    checked_at?: string | null
+    retry_after_seconds?: number | null
   }
 }
 

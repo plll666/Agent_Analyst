@@ -24,6 +24,7 @@ export interface RequestOptions {
   method?: HttpMethod
   body?: unknown
   signal?: AbortSignal
+  idempotencyKey?: string
 }
 
 type SessionExpiredHandler = () => void
@@ -39,14 +40,18 @@ export const apiRequest = async <T>(
   decode: Decoder<T>,
   options: RequestOptions = {},
 ): Promise<T> => {
-  const { method = HTTP_METHODS.get, body, signal } = options
+  const { method = HTTP_METHODS.get, body, signal, idempotencyKey } = options
 
   const init: RequestInit = { method, credentials: 'include' }
+  const headers: Record<string, string> = {}
 
   if (body !== undefined) {
-    init.headers = { 'Content-Type': 'application/json' }
+    headers['Content-Type'] = 'application/json'
     init.body = JSON.stringify(body)
   }
+
+  if (idempotencyKey !== undefined) headers['Idempotency-Key'] = idempotencyKey
+  if (Object.keys(headers).length > 0) init.headers = headers
 
   if (signal !== undefined) {
     init.signal = signal
@@ -62,7 +67,27 @@ export const apiRequest = async <T>(
       sessionExpiredHandler?.()
     }
 
-    throw new ApiError(response.status, detail.code, detail.message)
+    const context =
+      typeof payload === 'object' &&
+      payload !== null &&
+      'detail' in payload &&
+      typeof payload.detail === 'object' &&
+      payload.detail !== null &&
+      'context' in payload.detail &&
+      typeof payload.detail.context === 'object' &&
+      payload.detail.context !== null
+        ? (payload.detail.context as Record<string, unknown>)
+        : null
+    const retryAfter = response.headers.get('Retry-After')
+    throw new ApiError(
+      response.status,
+      detail.code,
+      detail.message,
+      typeof context?.request_id === 'string'
+        ? context.request_id
+        : response.headers.get('X-Request-ID'),
+      retryAfter !== null && Number.isFinite(Number(retryAfter)) ? Number(retryAfter) : null,
+    )
   }
 
   if (response.status === 204) {
@@ -97,7 +122,14 @@ export const apiUpload = async <T>(path: string, file: File, decode: Decoder<T>)
     const payload: unknown = await response.json().catch(() => null)
     const detail = decodeApiErrorDetail(payload)
     if (response.status === 401) sessionExpiredHandler?.()
-    throw new ApiError(response.status, detail.code, detail.message)
+    const retryAfter = response.headers.get('Retry-After')
+    throw new ApiError(
+      response.status,
+      detail.code,
+      detail.message,
+      response.headers.get('X-Request-ID'),
+      retryAfter !== null && Number.isFinite(Number(retryAfter)) ? Number(retryAfter) : null,
+    )
   }
 
   const payload: unknown = await response.json().catch(() => null)

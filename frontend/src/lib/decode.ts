@@ -9,6 +9,8 @@ import {
 } from '../types/api'
 import type {
   ApiErrorDetail,
+  Artifact,
+  ArtifactContent,
   AnalysisStage,
   BehavioralModel,
   Effect,
@@ -22,8 +24,10 @@ import type {
   ModelVersion,
   ProfileSummary,
   Project,
+  ProjectMember,
   RequirementFragment,
   RequirementImport,
+  RequirementImportCapabilities,
   RelatedRequirement,
   Requirement,
   RootCause,
@@ -142,6 +146,9 @@ export const decodeUser: Decoder<User> = (value) => {
 
 export const decodeProject: Decoder<Project> = (value) => {
   const source = expectRecord(value)
+  const permissions = source['permissions']
+  const features = source['feature_capabilities']
+  const role = source['my_role']
 
   return {
     id: readString(source, 'id'),
@@ -149,6 +156,45 @@ export const decodeProject: Decoder<Project> = (value) => {
     description: readNullableString(source, 'description'),
     created_at: readString(source, 'created_at'),
     updated_at: readString(source, 'updated_at'),
+    owner_id: readNullableString(source, 'owner_id'),
+    current_requirement_id: readNullableString(source, 'current_requirement_id'),
+    ...(role === 'OWNER' || role === 'EDITOR' || role === 'VIEWER' ? { my_role: role } : {}),
+    ...(isRecord(permissions)
+      ? {
+          permissions: {
+            read: readBoolean(permissions, 'read'),
+            edit_project: readBoolean(permissions, 'edit_project'),
+            manage_members: readBoolean(permissions, 'manage_members'),
+            edit_requirements: readBoolean(permissions, 'edit_requirements'),
+            run_analysis: readBoolean(permissions, 'run_analysis'),
+            cancel_analysis: readBoolean(permissions, 'cancel_analysis'),
+            download_files: readBoolean(permissions, 'download_files'),
+          },
+        }
+      : {}),
+    ...(isRecord(features)
+      ? {
+          feature_capabilities: {
+            process_graph: features['process_graph'] === true,
+            fix_proposals: features['fix_proposals'] === true,
+          },
+        }
+      : {}),
+  }
+}
+
+export const decodeProjectMember: Decoder<ProjectMember> = (value) => {
+  const source = expectRecord(value)
+  const role = readString(source, 'role')
+  if (role !== 'OWNER' && role !== 'EDITOR' && role !== 'VIEWER') {
+    throw new DecodeError('Неизвестная роль участника')
+  }
+  return {
+    user_id: readString(source, 'user_id'),
+    email: readString(source, 'email'),
+    display_name: readNullableString(source, 'display_name'),
+    role,
+    joined_at: readNullableString(source, 'joined_at'),
   }
 }
 
@@ -164,6 +210,19 @@ export const decodeRequirement: Decoder<Requirement> = (value) => {
     created_at: readString(source, 'created_at'),
     source_import_id: readNullableString(source, 'source_import_id'),
     source_modified: source['source_modified'] === true,
+    ...(isRecord(source['created_by'])
+      ? {
+          created_by: {
+            id: readString(source['created_by'], 'id'),
+            display_name: readNullableString(source['created_by'], 'display_name'),
+          },
+        }
+      : {}),
+    parent_requirement_id: readNullableString(source, 'parent_requirement_id'),
+    restored_from_id: readNullableString(source, 'restored_from_id'),
+    ...(typeof source['origin'] === 'string'
+      ? { origin: source['origin'] as NonNullable<Requirement['origin']> }
+      : {}),
     ...(source['fragments'] === undefined
       ? {}
       : { fragments: readArray(source, 'fragments').map(decodeRequirementFragment) }),
@@ -182,13 +241,14 @@ const decodeRequirementFragment = (value: unknown): RequirementFragment => {
     start: readNumber(source, 'start'),
     end: readNumber(source, 'end'),
     source_locator: readNullableString(source, 'source_locator'),
+    page_number: typeof source['page_number'] === 'number' ? source['page_number'] : null,
   }
 }
 
 export const decodeRequirementImport: Decoder<RequirementImport> = (value) => {
   const source = expectRecord(value)
   const format = readString(source, 'format')
-  if (format !== 'txt' && format !== 'docx') {
+  if (format !== 'txt' && format !== 'docx' && format !== 'pdf') {
     throw new DecodeError(`Неизвестный формат требования «${format}»`)
   }
   return {
@@ -202,9 +262,79 @@ export const decodeRequirementImport: Decoder<RequirementImport> = (value) => {
     fragments: readArray(source, 'fragments').map(decodeRequirementFragment),
     warnings: readArray(source, 'warnings').map((item) => {
       const warning = expectRecord(item)
-      return { code: readString(warning, 'code'), message: readString(warning, 'message') }
+      return {
+        code: readString(warning, 'code'),
+        message: readString(warning, 'message'),
+        pages: Array.isArray(warning['pages'])
+          ? warning['pages'].filter((page): page is number => typeof page === 'number')
+          : [],
+      }
     }),
     created_at: readString(source, 'created_at'),
+    page_count: typeof source['page_count'] === 'number' ? source['page_count'] : null,
+    ...(typeof source['extraction_version'] === 'string'
+      ? { extraction_version: source['extraction_version'] }
+      : {}),
+  }
+}
+
+export const decodeImportCapabilities: Decoder<RequirementImportCapabilities> = (value) => {
+  const source = expectRecord(value)
+  const formats = readStringArray(readArray(source, 'formats'), 'formats').filter(
+    (format): format is 'txt' | 'docx' | 'pdf' =>
+      format === 'txt' || format === 'docx' || format === 'pdf',
+  )
+  const pdf = source['pdf']
+  return {
+    formats,
+    max_file_bytes: readNumber(source, 'max_file_bytes'),
+    max_text_chars: readNumber(source, 'max_text_chars'),
+    txt_encoding: readString(source, 'txt_encoding'),
+    ...(isRecord(pdf)
+      ? {
+          pdf: {
+            text_layer_only: readBoolean(pdf, 'text_layer_only'),
+            max_pages: readNumber(pdf, 'max_pages'),
+            timeout_seconds: readNumber(pdf, 'timeout_seconds'),
+          },
+        }
+      : {}),
+  }
+}
+
+export const decodeArtifact: Decoder<Artifact> = (value) => {
+  const source = expectRecord(value)
+  const kind = readString(source, 'kind')
+  const availability = readString(source, 'availability')
+  if (kind !== 'tla_spec' && kind !== 'tlc_config' && kind !== 'tlc_output') {
+    throw new DecodeError('Неизвестный вид артефакта')
+  }
+  if (!['AVAILABLE', 'MISSING', 'UNKNOWN'].includes(availability)) {
+    throw new DecodeError('Неизвестная доступность артефакта')
+  }
+  return {
+    id: readString(source, 'id'),
+    verification_id: readString(source, 'verification_id'),
+    model_version_id: readNullableString(source, 'model_version_id'),
+    build_index: typeof source['build_index'] === 'number' ? source['build_index'] : null,
+    property_id: readNullableString(source, 'property_id'),
+    kind,
+    filename: readString(source, 'filename'),
+    content_type: readString(source, 'content_type'),
+    size_bytes: readNumber(source, 'size_bytes'),
+    sha256: readString(source, 'sha256'),
+    created_at: readString(source, 'created_at'),
+    availability: availability as Artifact['availability'],
+  }
+}
+
+export const decodeArtifactContent: Decoder<ArtifactContent> = (value) => {
+  const source = expectRecord(value)
+  return {
+    artifact_id: readString(source, 'artifact_id'),
+    text: readString(source, 'text'),
+    truncated: readBoolean(source, 'truncated'),
+    preview_limit_bytes: readNumber(source, 'preview_limit_bytes'),
   }
 }
 
@@ -506,6 +636,55 @@ export const decodeVerification: Decoder<Verification> = (value) => {
     root_cause: rootCause === null || rootCause === undefined ? null : (rootCause as RootCause),
     reasoning: typeof source['reasoning'] === 'boolean' ? source['reasoning'] : null,
     created_at: readString(source, 'created_at'),
+    reason_code: readNullableString(source, 'reason_code'),
+  }
+  if (isRecord(source['freshness'])) {
+    const freshness = source['freshness']
+    const requirement = readString(freshness, 'requirement')
+    const configuration = readString(freshness, 'configuration')
+    if (
+      ['CURRENT', 'PREVIOUS', 'UNKNOWN'].includes(requirement) &&
+      ['MATCH', 'DIFFERENT', 'UNKNOWN'].includes(configuration)
+    ) {
+      verification.freshness = {
+        requirement: requirement as NonNullable<Verification['freshness']>['requirement'],
+        configuration: configuration as NonNullable<Verification['freshness']>['configuration'],
+        current_requirement_id: readNullableString(freshness, 'current_requirement_id'),
+      }
+    }
+  }
+  if (isRecord(source['reasoning_info'])) {
+    const info = source['reasoning_info']
+    const mode = readString(info, 'effective_mode')
+    const confirmation = readString(info, 'confirmation')
+    if (
+      ['ON', 'OFF', 'PROVIDER_DEFAULT'].includes(mode) &&
+      ['CONFIRMED', 'UNKNOWN', 'NOT_APPLICABLE'].includes(confirmation)
+    ) {
+      verification.reasoning_info = {
+        requested: typeof info['requested'] === 'boolean' ? info['requested'] : null,
+        effective_mode: mode as NonNullable<Verification['reasoning_info']>['effective_mode'],
+        capability_state: readString(info, 'capability_state'),
+        confirmation: confirmation as NonNullable<Verification['reasoning_info']>['confirmation'],
+        provider_parameters: isRecord(info['provider_parameters'])
+          ? info['provider_parameters']
+          : {},
+      }
+    }
+  }
+  if (isRecord(source['report_capabilities'])) {
+    const report = source['report_capabilities']
+    verification.report_capabilities = {
+      property_results: report['property_results'] === true,
+      coverage_audit: report['coverage_audit'] === true,
+      llm_metrics: report['llm_metrics'] === true,
+    }
+  }
+  if (isRecord(source['created_by'])) {
+    verification.created_by = {
+      id: readString(source['created_by'], 'id'),
+      display_name: readNullableString(source['created_by'], 'display_name'),
+    }
   }
   const activeStages = source['active_stages']
   if (activeStages !== undefined) {
@@ -541,11 +720,20 @@ export const decodeLlmCapabilities: Decoder<LlmCapabilities> = (value) => {
 
   return {
     model: readString(source, 'model'),
+    ...(typeof source['config_id'] === 'string' ? { config_id: source['config_id'] } : {}),
     reasoning: {
       available: typeof available === 'boolean' ? available : null,
       always_on: reasoning['always_on'] === true,
       source: typeof reasoning['source'] === 'string' ? reasoning['source'] : 'unknown',
       detail: readNullableString(reasoning, 'detail'),
+      ...(typeof reasoning['state'] === 'string'
+        ? { state: reasoning['state'] as NonNullable<LlmCapabilities['reasoning']['state']> }
+        : {}),
+      checked_at: readNullableString(reasoning, 'checked_at'),
+      retry_after_seconds:
+        typeof reasoning['retry_after_seconds'] === 'number'
+          ? reasoning['retry_after_seconds']
+          : null,
     },
   }
 }

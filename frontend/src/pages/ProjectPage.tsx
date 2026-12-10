@@ -77,7 +77,7 @@ export function ProjectPage() {
       />
 
       <div className="flex flex-1 flex-col">
-        <RequirementWorkspace projectId={projectId} versions={versions} />
+        <RequirementWorkspace projectId={projectId} versions={versions} project={project} />
       </div>
     </div>
   )

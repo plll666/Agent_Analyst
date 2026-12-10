@@ -70,9 +70,7 @@ export function AnalysisPage() {
   const [selectedVerificationId, setSelectedVerificationId] = useState<string | null>(null)
   const [isDetailsOpen, setIsDetailsOpen] = useState(false)
   const [isDetailsMounted, setIsDetailsMounted] = useState(false)
-  // По умолчанию рассуждаем: качество модели важнее скорости. Если провайдер
-  // не умеет или рассуждает всегда, выбор не показывается и не отправляется.
-  const [reasoning, setReasoning] = useState(true)
+  const [reasoning, setReasoning] = useState<boolean | null>(null)
   const [reusedVerificationId, setReusedVerificationId] = useState<string | null>(null)
 
   const project = projectQuery.data ?? null
@@ -84,11 +82,14 @@ export function AnalysisPage() {
   const currentModel = models.at(0) ?? null
   const requirements = requirementsQuery.data ?? []
   const currentRequirement = requirements.find((requirement) => requirement.is_current) ?? null
-  const canAnalyze = currentRequirement !== null
+  const canAnalyze = currentRequirement !== null && project?.permissions?.run_analysis !== false
   const isStarting = startMutation.isPending
   const reasoningCapability = capabilitiesQuery.data?.reasoning
   const reasoningChoice =
-    reasoningCapability?.available !== false && !reasoningCapability?.always_on
+    capabilitiesQuery.isSuccess &&
+    reasoningCapability?.available !== false &&
+    !reasoningCapability?.always_on &&
+    reasoningCapability?.state !== 'UNCONFIGURED'
   const selectedVerification =
     verifications.find((verification) => verification.id === selectedVerificationId) ??
     verifications.at(0) ??
@@ -98,9 +99,11 @@ export function AnalysisPage() {
       null)
     : currentRequirement
   const verificationModel =
-    models.find((model) => model.id === selectedVerification?.model_version_id) ?? currentModel
+    models.find((model) => model.id === selectedVerification?.model_version_id) ?? null
   const viewedModel =
-    models.find((model) => model.id === selectedModelId) ?? verificationModel ?? currentModel
+    selectedModelId === null
+      ? verificationModel
+      : (models.find((model) => model.id === selectedModelId) ?? null)
   const analysisEvents = useAnalysisEvents(projectId, selectedVerification)
 
   const isLoading =
@@ -255,7 +258,11 @@ export function AnalysisPage() {
   }
 
   const handleAnswer = async (verificationId: string, answer: string) => {
-    const next = await answerMutation.mutateAsync({ verificationId, answer })
+    const next = await answerMutation.mutateAsync({
+      verificationId,
+      answer,
+      baseRequirementId: currentRequirement?.id ?? null,
+    })
     setSelectedVerificationId(next.id)
   }
 
@@ -326,14 +333,16 @@ export function AnalysisPage() {
                 description={
                   canAnalyze
                     ? 'Запустите анализ — агент построит модель, проверит её и объяснит результат. Всё идёт в фоне, страницу обновлять не нужно.'
-                    : 'Сначала сохраните текст требования: агенту не из чего построить модель.'
+                    : currentRequirement === null
+                      ? 'Сначала сохраните текст требования: агенту не из чего построить модель.'
+                      : 'У вас доступ для просмотра. Запускать анализ может редактор или владелец.'
                 }
                 className="h-full min-h-72"
                 action={
                   canAnalyze ? (
                     <div className="flex w-full max-w-sm flex-col items-stretch gap-3">
                       {reasoningChoice && (
-                        <ReasoningToggle checked={reasoning} onChange={setReasoning} />
+                        <ReasoningToggle checked={reasoning ?? false} onChange={setReasoning} />
                       )}
                       <Button loading={isStarting} onClick={handleStartAnalysis} size="lg">
                         Запустить анализ
@@ -358,6 +367,19 @@ export function AnalysisPage() {
                     Показан сохранённый результат. Новый вызов LLM и TLC не выполнялся.
                   </div>
                 ) : null}
+                {selectedVerification.freshness?.requirement === 'PREVIOUS' ||
+                selectedVerification.freshness?.configuration === 'DIFFERENT' ? (
+                  <div
+                    role="status"
+                    className="rounded-field border border-warning/30 bg-raised/30 px-4 py-3 text-xs text-muted"
+                  >
+                    Это результат{' '}
+                    {selectedVerification.freshness.requirement === 'PREVIOUS'
+                      ? 'предыдущей версии требования'
+                      : 'другой конфигурации анализа'}
+                    . Текущий текст и настройки могли измениться.
+                  </div>
+                ) : null}
                 {selectedVerification.status === 'PENDING' ||
                 selectedVerification.execution_status === 'QUEUED' ||
                 selectedVerification.execution_status === 'RUNNING' ||
@@ -367,7 +389,10 @@ export function AnalysisPage() {
                     stages={analysisEvents.stages}
                     streamState={analysisEvents.streamState}
                     isCancelling={cancelMutation.isPending}
-                    onCancel={() => cancelMutation.mutate(selectedVerification.id)}
+                    onCancel={() => {
+                      if (project.permissions?.cancel_analysis !== false)
+                        cancelMutation.mutate(selectedVerification.id)
+                    }}
                   />
                 ) : null}
                 <VerificationOutcome
@@ -377,7 +402,8 @@ export function AnalysisPage() {
                   isDetailsOpen={isDetailsOpen}
                   onToggleDetails={handleToggleDetails}
                   onAnswer={
-                    canAnalyze
+                    project.permissions?.edit_requirements !== false &&
+                    currentRequirement?.id === selectedVerification.requirement_id
                       ? (answer) => handleAnswer(selectedVerification.id, answer)
                       : undefined
                   }
@@ -400,8 +426,38 @@ export function AnalysisPage() {
                 : 'Каждый запуск — новая итерация: агент строит модель по текущему тексту требования и проверяет её движком'}
             </p>
             {reasoningChoice && (
-              <ReasoningToggle checked={reasoning} onChange={setReasoning} disabled={isStarting} />
+              <ReasoningToggle
+                checked={reasoning ?? false}
+                onChange={setReasoning}
+                disabled={isStarting}
+              />
             )}
+            {reasoningChoice && reasoning === null ? (
+              <p className="text-xs text-subtle">
+                Режим не выбран — будет применена настройка провайдера.
+              </p>
+            ) : null}
+            {capabilitiesQuery.isPending ? (
+              <p className="text-xs text-subtle">Проверяем поддержку рассуждений…</p>
+            ) : capabilitiesQuery.isError ? (
+              <button
+                type="button"
+                className="text-left text-xs text-warning underline underline-offset-2"
+                onClick={() => void capabilitiesQuery.refetch()}
+              >
+                Не удалось проверить режим рассуждений. Повторить
+              </button>
+            ) : reasoningCapability?.always_on ? (
+              <p className="text-xs text-subtle">Рассуждения всегда включены у этой модели.</p>
+            ) : reasoningCapability?.available === false ? (
+              <p className="text-xs text-subtle">
+                Эта модель не поддерживает переключение рассуждений.
+              </p>
+            ) : reasoningCapability?.available === null ? (
+              <p className="text-xs text-subtle">
+                Поддержка режима не подтверждена. Фактический режим будет показан в деталях прогона.
+              </p>
+            ) : null}
             {canAnalyze ? (
               <div className="flex flex-col gap-2">
                 <Button className="w-full" loading={isStarting} onClick={handleStartAnalysis}>
@@ -468,6 +524,11 @@ export function AnalysisPage() {
               stages={analysisEvents.stages}
               stagesLoading={analysisEvents.isLoading}
               stagesUnavailable={analysisEvents.isUnavailable}
+              projectId={projectId}
+              processGraphEnabled={project.feature_capabilities?.process_graph === true}
+              fixProposalsEnabled={project.feature_capabilities?.fix_proposals === true}
+              currentRequirement={currentRequirement}
+              canEditRequirements={project.permissions?.edit_requirements !== false}
             />
           </div>
         ) : null}
