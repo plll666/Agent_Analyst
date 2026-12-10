@@ -7,7 +7,7 @@ import { cn } from '../../lib/cn'
 import type { Project } from '../../types/api'
 import { ProjectFormDialog } from './ProjectFormDialog'
 
-export type ProjectTab = 'requirement' | 'analysis'
+export type ProjectTab = 'requirement' | 'analysis' | 'members'
 
 export interface ProjectHeaderProps {
   project: Project
@@ -28,17 +28,19 @@ export function ProjectHeader({ project, eyebrow, tab }: ProjectHeaderProps) {
       <PageHeader
         backTo="/projects"
         backLabel="Все проекты"
-        eyebrow={eyebrow}
+        eyebrow={`${eyebrow}${project.my_role ? ` · ${project.my_role === 'OWNER' ? 'владелец' : project.my_role === 'EDITOR' ? 'редактор' : 'наблюдатель'}` : ''}`}
         title={project.name}
         description={project.description ?? 'Описание проекта не заполнено'}
         actions={
-          <Button
-            variant="secondary"
-            className="w-full @lg:w-auto"
-            onClick={() => setIsSettingsOpen(true)}
-          >
-            Настройки
-          </Button>
+          project.permissions?.edit_project === false ? null : (
+            <Button
+              variant="secondary"
+              className="w-full @lg:w-auto"
+              onClick={() => setIsSettingsOpen(true)}
+            >
+              Настройки
+            </Button>
+          )
         }
       />
 
@@ -56,6 +58,14 @@ export function ProjectHeader({ project, eyebrow, tab }: ProjectHeaderProps) {
         >
           Анализ
         </NavLink>
+        {project.my_role !== undefined ? (
+          <NavLink
+            to={`/projects/${project.id}/members`}
+            className={cn(TAB_CLASS, tab === 'members' && TAB_ACTIVE_CLASS, 'text-muted')}
+          >
+            Команда
+          </NavLink>
+        ) : null}
       </nav>
 
       <ProjectFormDialog

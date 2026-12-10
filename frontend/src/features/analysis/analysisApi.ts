@@ -68,7 +68,7 @@ export const startAnalysis = (
       }
       return { verification, mode }
     },
-    { method: HTTP_METHODS.post, body },
+    { method: HTTP_METHODS.post, body, idempotencyKey: crypto.randomUUID() },
   )
 }
 
@@ -132,8 +132,10 @@ export const answerAnalysis = (
   projectId: string,
   verificationId: string,
   answer: string,
+  baseRequirementId: string | null,
 ): Promise<Verification> =>
   apiRequest(`${analysesPath(projectId)}/${verificationId}/answer`, decodeVerification, {
     method: HTTP_METHODS.post,
-    body: { answer },
+    body: { answer, base_requirement_id: baseRequirementId },
+    idempotencyKey: crypto.randomUUID(),
   })

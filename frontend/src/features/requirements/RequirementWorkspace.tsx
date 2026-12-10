@@ -1,22 +1,48 @@
 import { useRef, useState } from 'react'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useGSAP } from '@gsap/react'
 import gsap from 'gsap'
 
 import { ANIMATION, MOTION_MEDIA } from '../../lib/motion'
-import type { Requirement } from '../../types/api'
+import { queryKeys } from '../../lib/queryKeys'
+import { useToast } from '../../lib/toastContext'
+import { toUserMessage } from '../../lib/errors'
+import { Button } from '../../components/Button'
+import type { Project, Requirement } from '../../types/api'
 import { RequirementEditor } from './RequirementEditor'
 import { VersionHistory } from './VersionHistory'
+import { VersionCompare } from './VersionCompare'
+import { restoreRequirement } from './requirementsApi'
 
 export interface RequirementWorkspaceProps {
   projectId: string
   versions: Requirement[]
+  project: Project
 }
 
-export function RequirementWorkspace({ projectId, versions }: RequirementWorkspaceProps) {
+export function RequirementWorkspace({ projectId, versions, project }: RequirementWorkspaceProps) {
   const rootRef = useRef<HTMLDivElement>(null)
   const [selectedId, setSelectedId] = useState<string | null>(null)
-
+  const client = useQueryClient()
+  const { push } = useToast()
   const currentVersion = versions.find((version) => version.is_current) ?? null
+  const restore = useMutation({
+    mutationFn: (versionId: string) => restoreRequirement(projectId, versionId, currentVersion!.id),
+    onSuccess: (requirement) => {
+      setSelectedId(null)
+      void client.invalidateQueries({ queryKey: queryKeys.requirements(projectId) })
+      push({
+        tone: 'success',
+        title:
+          requirement.id === currentVersion?.id
+            ? 'Этот текст уже текущий'
+            : 'Создана новая версия из истории',
+      })
+    },
+    onError: (error) =>
+      push({ tone: 'danger', title: 'Не удалось восстановить', description: toUserMessage(error) }),
+  })
+
   const selectedVersion =
     versions.find((version) => version.id === selectedId) ??
     currentVersion ??
@@ -78,13 +104,30 @@ export function RequirementWorkspace({ projectId, versions }: RequirementWorkspa
         </div>
       ) : null}
 
-      <div data-panel="editor" key={selectedVersion?.id ?? 'draft'}>
+      <div data-panel="editor" key={selectedId ?? 'current'} className="flex flex-col gap-4">
         <RequirementEditor
           projectId={projectId}
           requirement={selectedVersion}
+          currentRequirement={currentVersion}
+          canEdit={project.permissions?.edit_requirements !== false}
           onGoToCurrent={handleGoToCurrent}
           onSaved={handleSaved}
         />
+        {selectedVersion && currentVersion && selectedVersion.id !== currentVersion.id ? (
+          <>
+            <VersionCompare older={selectedVersion} current={currentVersion} />
+            {project.permissions?.edit_requirements !== false && (
+              <Button
+                variant="secondary"
+                className="self-start"
+                loading={restore.isPending}
+                onClick={() => restore.mutate(selectedVersion.id)}
+              >
+                Создать новую версию из этого текста
+              </Button>
+            )}
+          </>
+        ) : null}
       </div>
     </div>
   )

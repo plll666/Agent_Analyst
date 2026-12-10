@@ -22,6 +22,7 @@ const hasPendingVerification = (verifications: Verification[]): boolean =>
 export interface AnswerPayload {
   verificationId: string
   answer: string
+  baseRequirementId: string | null
 }
 
 export function useModelVersions(projectId: string) {
@@ -49,8 +50,7 @@ export function useLlmCapabilities() {
   return useQuery({
     queryKey: queryKeys.llmCapabilities,
     queryFn: fetchLlmCapabilities,
-    // Возможности модели меняются только вместе с настройками сервера.
-    staleTime: 10 * 60 * 1000,
+    staleTime: (query) => (query.state.data?.reasoning.available === null ? 0 : 10 * 60 * 1000),
     retry: false,
   })
 }
@@ -113,8 +113,8 @@ export function useAnswerAnalysis(projectId: string) {
   const { push } = useToast()
 
   return useMutation({
-    mutationFn: ({ verificationId, answer }: AnswerPayload) =>
-      answerAnalysis(projectId, verificationId, answer),
+    mutationFn: ({ verificationId, answer, baseRequirementId }: AnswerPayload) =>
+      answerAnalysis(projectId, verificationId, answer, baseRequirementId),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: queryKeys.verifications(projectId) })
       void queryClient.invalidateQueries({ queryKey: queryKeys.models(projectId) })

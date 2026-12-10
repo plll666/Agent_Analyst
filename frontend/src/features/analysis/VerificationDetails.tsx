@@ -1,10 +1,14 @@
 import { Badge } from '../../components/Badge'
 import { formatDateTime, formatDuration } from '../../lib/format'
-import type { AnalysisStage, ModelVersion, Verification } from '../../types/api'
+import type { AnalysisStage, ModelVersion, Requirement, Verification } from '../../types/api'
 import { AnalysisStageList } from './AnalysisProgress'
 import { CounterexampleSteps } from './CounterexampleSteps'
 import { ModelView } from './ModelView'
 import { PROPERTY_TYPE_LABELS } from './verificationStatus'
+import { ArtifactExplorer } from './ArtifactExplorer'
+import { ProcessMap } from './ProcessMap'
+import { FixProposalPanel } from './FixProposalPanel'
+import { ReportInsights } from './ReportInsights'
 
 const SECTION_TITLE_CLASS = 'eyebrow'
 
@@ -14,6 +18,11 @@ export interface VerificationDetailsProps {
   stages: AnalysisStage[]
   stagesLoading: boolean
   stagesUnavailable: boolean
+  projectId: string
+  processGraphEnabled: boolean
+  fixProposalsEnabled: boolean
+  currentRequirement: Requirement | null
+  canEditRequirements: boolean
 }
 
 export function VerificationDetails({
@@ -22,6 +31,11 @@ export function VerificationDetails({
   stages,
   stagesLoading,
   stagesUnavailable,
+  projectId,
+  processGraphEnabled,
+  fixProposalsEnabled,
+  currentRequirement,
+  canEditRequirements,
 }: VerificationDetailsProps) {
   const { statistics } = verification
 
@@ -57,6 +71,43 @@ export function VerificationDetails({
           </div>
 
           <div className="flex justify-between gap-3 border-b border-line/60 py-1.5">
+            <dt className="text-subtle">Версия требования</dt>
+            <dd className="font-mono text-muted">
+              {verification.requirement_id?.slice(0, 8) ?? '—'}
+              {verification.freshness?.requirement === 'PREVIOUS' ? ' · предыдущая' : ''}
+            </dd>
+          </div>
+
+          <div className="flex justify-between gap-3 border-b border-line/60 py-1.5">
+            <dt className="text-subtle">Настройки</dt>
+            <dd className="font-mono text-muted">
+              {verification.freshness?.configuration === 'DIFFERENT'
+                ? 'изменились'
+                : verification.freshness?.configuration === 'MATCH'
+                  ? 'актуальны'
+                  : 'неизвестно'}
+            </dd>
+          </div>
+
+          <div className="flex justify-between gap-3 border-b border-line/60 py-1.5">
+            <dt className="text-subtle">Рассуждения</dt>
+            <dd className="text-right font-mono text-muted">
+              {verification.reasoning_info
+                ? `${verification.reasoning_info.requested === null ? 'выбор не задан' : verification.reasoning_info.requested ? 'запрошены' : 'отключены'} · ${verification.reasoning_info.confirmation === 'CONFIRMED' ? 'подтверждены' : verification.reasoning_info.confirmation === 'UNKNOWN' ? 'не подтверждены' : 'не применяются'}`
+                : 'нет данных'}
+            </dd>
+          </div>
+
+          {verification.created_by ? (
+            <div className="flex justify-between gap-3 border-b border-line/60 py-1.5">
+              <dt className="text-subtle">Запустил</dt>
+              <dd className="text-muted">
+                {verification.created_by.display_name ?? verification.created_by.id.slice(0, 8)}
+              </dd>
+            </div>
+          ) : null}
+
+          <div className="flex justify-between gap-3 border-b border-line/60 py-1.5">
             <dt className="text-subtle">Свойство</dt>
             <dd className="font-mono text-muted">{verification.property_id ?? '—'}</dd>
           </div>
@@ -75,6 +126,20 @@ export function VerificationDetails({
             <dt className="text-subtle">Дата прогона</dt>
             <dd className="font-mono text-muted">{formatDateTime(verification.created_at)}</dd>
           </div>
+
+          <div className="flex justify-between gap-3 border-b border-line/60 py-1.5">
+            <dt className="text-subtle">ID прогона</dt>
+            <dd className="max-w-48 truncate font-mono text-muted" title={verification.id}>
+              {verification.id}
+            </dd>
+          </div>
+
+          {verification.reason_code ? (
+            <div className="flex justify-between gap-3 border-b border-line/60 py-1.5">
+              <dt className="text-subtle">Причина остановки</dt>
+              <dd className="font-mono text-muted">{verification.reason_code}</dd>
+            </div>
+          ) : null}
 
           <div className="flex flex-col gap-1.5 border-b border-line/60 py-1.5 @md:col-span-2">
             <dt className="text-subtle">Свойства модели</dt>
@@ -134,6 +199,27 @@ export function VerificationDetails({
       )}
 
       {modelVersion === null ? null : <ModelView modelVersion={modelVersion} />}
+      <ReportInsights projectId={projectId} verification={verification} />
+      {processGraphEnabled && modelVersion?.id === verification.model_version_id ? (
+        <ProcessMap
+          projectId={projectId}
+          modelId={modelVersion.id}
+          verificationId={verification.id}
+        />
+      ) : null}
+      {fixProposalsEnabled &&
+      verification.status === 'PROPERTY_VIOLATED' &&
+      verification.counterexample &&
+      (verification.root_cause === 'REQUIREMENT_ERROR' ||
+        verification.root_cause === 'MISSING_RULE') ? (
+        <FixProposalPanel
+          projectId={projectId}
+          verification={verification}
+          currentRequirement={currentRequirement}
+          canEdit={canEditRequirements}
+        />
+      ) : null}
+      <ArtifactExplorer projectId={projectId} verification={verification} />
     </div>
   )
 }

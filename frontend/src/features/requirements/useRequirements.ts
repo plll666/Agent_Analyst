@@ -2,8 +2,23 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { useToast } from '../../lib/toastContext'
 import { queryKeys } from '../../lib/queryKeys'
-import type { RequirementPayload } from '../../types/api'
-import { createRequirement, fetchRequirements, importRequirementFile } from './requirementsApi'
+import type { Requirement, RequirementPayload } from '../../types/api'
+import {
+  createRequirement,
+  fetchImportCapabilities,
+  fetchRequirements,
+  importRequirementFile,
+} from './requirementsApi'
+
+export function useImportCapabilities(projectId: string) {
+  return useQuery({
+    queryKey: queryKeys.importCapabilities(projectId),
+    queryFn: () => fetchImportCapabilities(projectId),
+    enabled: projectId !== '',
+    retry: false,
+    staleTime: 300000,
+  })
+}
 
 export function useRequirements(projectId: string) {
   return useQuery({
@@ -20,11 +35,16 @@ export function useSaveRequirement(projectId: string) {
   return useMutation({
     mutationFn: (payload: RequirementPayload) => createRequirement(projectId, payload),
     onSuccess: (requirement) => {
+      const alreadyExists = (
+        queryClient.getQueryData<Requirement[]>(queryKeys.requirements(projectId)) ?? []
+      ).some((version) => version.id === requirement.id)
       void queryClient.invalidateQueries({ queryKey: queryKeys.requirements(projectId) })
       push({
         tone: 'success',
-        title: `Версия ${requirement.version} сохранена`,
-        description: 'Прежний текст остался в истории',
+        title: alreadyExists ? 'Текст уже сохранён' : `Версия ${requirement.version} сохранена`,
+        description: alreadyExists
+          ? 'Новая версия не создавалась'
+          : 'Прежний текст остался в истории',
       })
     },
   })
