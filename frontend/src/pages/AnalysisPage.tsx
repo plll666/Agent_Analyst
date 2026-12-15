@@ -25,7 +25,6 @@ import { useAnalysisEvents } from '../features/analysis/useAnalysisEvents'
 import { ProjectHeader } from '../features/projects/ProjectHeader'
 import { useProject } from '../features/projects/useProjects'
 import { useRequirements } from '../features/requirements/useRequirements'
-import { cn } from '../lib/cn'
 import { toUserMessage } from '../lib/errors'
 import { pluralizeVerifications } from '../lib/format'
 import { ANIMATION, MOTION_MEDIA } from '../lib/motion'
@@ -66,7 +65,6 @@ export function AnalysisPage() {
   const heroRef = useRef<HTMLDivElement>(null)
   const detailsRef = useRef<HTMLDivElement>(null)
 
-  const [selectedModelId, setSelectedModelId] = useState<string | null>(null)
   const [selectedVerificationId, setSelectedVerificationId] = useState<string | null>(null)
   const [isDetailsOpen, setIsDetailsOpen] = useState(false)
   const [isDetailsMounted, setIsDetailsMounted] = useState(false)
@@ -79,7 +77,6 @@ export function AnalysisPage() {
   const models = modelsQuery.data ?? []
   const verifications = verificationsQuery.data ?? []
 
-  const currentModel = models.at(0) ?? null
   const requirements = requirementsQuery.data ?? []
   const currentRequirement = requirements.find((requirement) => requirement.is_current) ?? null
   const canAnalyze = currentRequirement !== null && project?.permissions?.run_analysis !== false
@@ -100,10 +97,7 @@ export function AnalysisPage() {
     : currentRequirement
   const verificationModel =
     models.find((model) => model.id === selectedVerification?.model_version_id) ?? null
-  const viewedModel =
-    selectedModelId === null
-      ? verificationModel
-      : (models.find((model) => model.id === selectedModelId) ?? null)
+  const viewedModel = verificationModel
   const analysisEvents = useAnalysisEvents(projectId, selectedVerification)
 
   const isLoading =
@@ -423,7 +417,7 @@ export function AnalysisPage() {
             <p className="text-xs leading-relaxed text-muted">
               {currentRequirement === null
                 ? 'Сначала сохраните текст требования — модель строится из него'
-                : 'Каждый запуск — новая итерация: агент строит модель по текущему тексту требования и проверяет её движком'}
+                : 'Для той же версии и настроек можно открыть сохранённый результат. «Пересчитать заново» выполнит новую проверку и сохранит предыдущую.'}
             </p>
             {reasoningChoice && (
               <ReasoningToggle
@@ -496,29 +490,8 @@ export function AnalysisPage() {
             className="order-3 min-w-0 overflow-hidden @4xl:col-span-2"
             data-details-block
           >
-            {models.length > 1 ? (
-              <div className="mb-4 flex flex-wrap items-center gap-2">
-                <span className="eyebrow">Версия модели</span>
-                {models.map((model) => (
-                  <button
-                    key={model.id}
-                    type="button"
-                    onClick={() => setSelectedModelId(model.id)}
-                    className={cn(
-                      'rounded-field border px-2.5 py-1 font-mono text-xs transition-colors duration-200',
-                      model.id === viewedModel?.id
-                        ? 'border-bone/45 bg-bone-soft/40 text-bone'
-                        : 'border-line text-subtle hover:border-line-strong hover:text-fg',
-                    )}
-                  >
-                    v{model.version}
-                    {model.id === currentModel?.id ? ' · текущая' : ''}
-                  </button>
-                ))}
-              </div>
-            ) : null}
-
             <VerificationDetails
+              key={selectedVerification.id}
               verification={selectedVerification}
               modelVersion={viewedModel}
               stages={analysisEvents.stages}

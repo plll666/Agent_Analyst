@@ -16,7 +16,7 @@ export function AppProviders({ children }: PropsWithChildren) {
     <ThemeProvider>
       <QueryClientProvider client={queryClient}>
         <ToastProvider>
-          <BrowserRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+          <BrowserRouter>
             <SessionExpiryBridge />
             {children}
           </BrowserRouter>

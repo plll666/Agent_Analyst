@@ -40,6 +40,7 @@ async def test_real_minio_import_and_integrity(
         download = await registered.get(f"{base}/{record.id}/file")
         assert download.content == data
         key = record.storage_uri.split(f"s3://{bucket}/", 1)[1]
+        uri, digest, size = record.storage_uri, record.sha256, record.size_bytes
         async with httpx.AsyncClient() as anonymous:
             assert (await anonymous.get(f"{endpoint}/{bucket}/{key}")).status_code == 403
         assert await asyncio.to_thread(store.put, key, data) == record.storage_uri
@@ -47,7 +48,7 @@ async def test_real_minio_import_and_integrity(
         assert (await registered.get(f"{base}/{record.id}/file")).status_code == 410
         with pytest.raises(ObjectMissingError):
             await asyncio.to_thread(
-                store.read, record.storage_uri, record.sha256, record.size_bytes
+                store.read, uri, digest, size
             )
     finally:
         await asyncio.to_thread(store.client.delete_bucket, Bucket=bucket)

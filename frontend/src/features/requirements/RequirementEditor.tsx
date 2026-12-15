@@ -173,7 +173,7 @@ export function RequirementEditor({
           )}
         </div>
 
-        {!isEditable ? (
+        {requirement !== null && !requirement.is_current ? (
           <Button variant="subtle" size="sm" onClick={onGoToCurrent}>
             Вернуться к текущей версии
           </Button>
@@ -303,6 +303,7 @@ export function RequirementEditor({
         ) : null}
         <Textarea
           ref={textAreaRef}
+          aria-label="Текст требования"
           value={text}
           rows={18}
           readOnly={!isEditable}

@@ -24,6 +24,7 @@ class AgentBudgets(SnapshotModel):
     max_rebuilds: int = Field(ge=0)
     build_attempts: int = Field(ge=1)
     explanation_attempts: int = Field(ge=1)
+    audit_attempts: int = Field(default=3, ge=1)
 
 
 class LLMSnapshot(SnapshotModel):
@@ -35,6 +36,10 @@ class LLMSnapshot(SnapshotModel):
     transport_backoff_seconds: float = Field(ge=0)
     reasoning_supported: str
     configured_reasoning_effort: str
+    reasoning_adapter: str = "auto"
+    configuration_version: str = "1"
+    reasoning_provider_parameters: dict[str, str | int | float | bool] = Field(default_factory=dict)
+    reasoning_capability_state: str | None = None
     send_reasoning: bool | None = None
     reasoning: bool | None
     reasoning_effort: str | None
@@ -59,6 +64,8 @@ class RunSnapshot(SnapshotModel):
     agent: AgentBudgets | None = None
     prompts: dict[str, str] | None = None
     agent_logic: str | None = None
+    auditor_version: str | None = None
+    reasoning_adapter_version: str | None = None
     llm_max_input_chars: int | None = Field(default=None, gt=0)
     llm: LLMSnapshot | None = None
     explanation_enabled: bool | None = None

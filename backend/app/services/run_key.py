@@ -22,7 +22,18 @@ from pydantic import ValidationError
 
 from app.agent.graph import AGENT_LOGIC_VERSION, MAX_REBUILDS
 from app.agent.llm import LLMSettings
-from app.agent.prompts import EXPLANATION_PROMPT_VERSION, MODELING_PROMPT_VERSION
+from app.agent.llm import llm_config_id as provider_config_id
+from app.agent.prompts import (
+    AUDIT_PROMPT_VERSION,
+    EXPLANATION_PROMPT_VERSION,
+    MODELING_PROMPT_VERSION,
+)
+from app.agent.versions import (
+    AUDITOR_VERSION,
+    REASONING_ADAPTER_VERSION,
+    TLA_COMPILER_VERSION,
+    TLC_PARSER_VERSION,
+)
 from app.config import get_settings
 from app.domain.behavioral_model import MODEL_SCHEMA_VERSION
 from app.domain.input_key import (
@@ -32,11 +43,6 @@ from app.domain.input_key import (
 )
 from app.domain.run_snapshot import RunSnapshot
 from app.worker.model_checker import EngineSettings
-
-# Версии алгоритмов ядра: их меняют вместе с ``app.domain.tla`` и
-# ``app.domain.tlc_output`` — другой разбор вывода даёт другие статусы.
-TLA_COMPILER_VERSION = "tla-compiler-1"
-TLC_PARSER_VERSION = "tlc-output-1"
 
 # Фактические параметры генерации: temperature зашит в клиенте LLM
 # (``app.agent.llm``) и одинаков для всех вызовов, поэтому входит в ключ
@@ -56,13 +62,17 @@ def analysis_config_snapshot(reasoning: bool | None) -> dict[str, Any]:
             "agent": {
                 "max_rebuilds": MAX_REBUILDS,
                 "build_attempts": llm.max_attempts,
+                "audit_attempts": llm.max_attempts,
                 "explanation_attempts": llm.max_attempts,
             },
             "prompts": {
                 "modeling": MODELING_PROMPT_VERSION,
+                "audit": AUDIT_PROMPT_VERSION,
                 "explanation": EXPLANATION_PROMPT_VERSION,
             },
             "agent_logic": AGENT_LOGIC_VERSION,
+            "auditor_version": AUDITOR_VERSION,
+            "reasoning_adapter_version": REASONING_ADAPTER_VERSION,
             "model_schema": MODEL_SCHEMA_VERSION,
             "llm_max_input_chars": get_settings().llm_max_input_chars,
             "llm": {
@@ -74,6 +84,10 @@ def analysis_config_snapshot(reasoning: bool | None) -> dict[str, Any]:
                 "transport_backoff_seconds": llm.transport_backoff_seconds,
                 "reasoning_supported": llm.reasoning_supported,
                 "configured_reasoning_effort": llm.reasoning_effort,
+                "reasoning_adapter": llm.reasoning_adapter,
+                "configuration_version": llm.configuration_version,
+                "reasoning_provider_parameters": {},
+                "reasoning_capability_state": None,
                 "max_output_tokens": llm.max_output_tokens,
                 "token_limit_parameter": llm.token_limit_parameter,
                 "reasoning": reasoning,
@@ -122,24 +136,7 @@ def llm_config_id(settings: LLMSettings) -> str:
     Returns:
         Строка ``sha256:<hex>``.
     """
-    digest = hashlib.sha256(
-        canonical_json(
-            {
-                "base_url": settings.base_url,
-                "model": settings.model,
-                "structured_mode": settings.structured_mode,
-                "max_output_tokens": settings.max_output_tokens,
-                "token_limit_parameter": settings.token_limit_parameter,
-                "reasoning_effort": settings.reasoning_effort,
-                "reasoning_supported": settings.reasoning_supported,
-                "timeout_seconds": settings.timeout_seconds,
-                "transport_retries": settings.transport_retries,
-                "transport_backoff_seconds": settings.transport_backoff_seconds,
-                "configuration_version": os.getenv("LLM_CONFIGURATION_VERSION", "1"),
-            }
-        )
-    ).hexdigest()
-    return f"sha256:{digest}"
+    return provider_config_id(settings)
 
 
 def analysis_input_key(
@@ -251,7 +248,13 @@ def executable_snapshot(snapshot: dict[str, Any]) -> bool:
         snapshot.get("schema_version") == 2
         and all(
             snapshot.get(key) == current.get(key)
-            for key in ("prompts", "agent_logic", "model_schema")
+            for key in (
+                "prompts",
+                "agent_logic",
+                "model_schema",
+                "auditor_version",
+                "reasoning_adapter_version",
+            )
         )
         and snapshot.get("llm", {}).get("provider_ref") == current["llm"]["provider_ref"]
         and all(

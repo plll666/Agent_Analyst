@@ -28,6 +28,24 @@ export function useAnalysisEvents(projectId: string, verification: Verification 
   const active = verification !== null && isRunning(verification)
 
   useEffect(() => {
+    if (!verificationId) return
+    if (verification?.model_version_id) {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.models(projectId) })
+    }
+    if (!active) {
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.analysisEvents(projectId, verificationId),
+      })
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.artifacts(projectId, verificationId),
+      })
+      for (const report of ['property-results', 'audits', 'llm-metrics']) {
+        void queryClient.invalidateQueries({ queryKey: [report, verificationId] })
+      }
+    }
+  }, [active, projectId, queryClient, verification?.model_version_id, verificationId])
+
+  useEffect(() => {
     setLiveEvents([])
   }, [verificationId])
 

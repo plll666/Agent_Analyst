@@ -840,7 +840,7 @@ def _emit_attempt_metric(
         provider_parameters=dict(state.plan.provider_parameters),
     )
     metric = LLMCallMetric(
-        call_id=uuid.uuid4().hex,
+        call_id=diagnostic_context.get().get("call_id", uuid.uuid4().hex),
         build_index=state.build_index,
         stage=state.stage,
         attempt=max(1, state.attempt_seq),
@@ -862,6 +862,10 @@ def _emit_attempt_metric(
         token_limit_note=state.token_decision.note,
     )
     state.recorded_metrics.append(metric)
+    trace = active_trace.get()
+    row = trace.current() if trace is not None else None
+    if row is not None:
+        row["reasoning_info"] = info.as_dict()
     state.emitted_for_current_attempt = True
     record_llm_metric(metric)
 

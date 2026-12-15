@@ -77,7 +77,7 @@ function AnswerForm({
           return
         }
 
-        void onSubmit(trimmed)
+        void onSubmit(trimmed).catch(() => undefined)
       }}
     >
       <label className="eyebrow" htmlFor="agent-answer">

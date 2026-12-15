@@ -1,5 +1,6 @@
 """Agent audit payloads validated against the exact immutable source and model."""
 
+import re
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -56,18 +57,25 @@ class AuditReport(AuditValue):
         coverage = []
         findings = []
         for item in (*self.coverage, *self.findings):
-            if item.quote not in source:
+            parts = item.quote.split()
+            matches = (
+                list(re.finditer(r"\s+".join(re.escape(part) for part in parts), source))
+                if parts
+                else []
+            )
+            if not matches:
                 raise ValueError("Audit quote is absent from its source requirement")
             if item.start is not None and (
                 item.end is None
                 or item.end <= item.start
                 or item.end > len(source)
-                or source[item.start : item.end] != item.quote
+                or " ".join(source[item.start : item.end].split()) != " ".join(parts)
             ):
                 raise ValueError("Audit quote does not match its code point offsets")
-            first = source.find(item.quote)
-            if source.find(item.quote, first + 1) >= 0:
+            if len(matches) > 1:
                 item = item.model_copy(update={"start": None, "end": None})
+            elif item.start is not None and item.end is not None:
+                item = item.model_copy(update={"quote": source[item.start : item.end]})
             if isinstance(item, AuditCoverage):
                 if set(item.transition_names) - transitions or set(item.property_ids) - properties:
                     raise ValueError("Audit references another model build")

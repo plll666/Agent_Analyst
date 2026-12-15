@@ -174,7 +174,7 @@ def _to_coverage_item(
     cleaned = quote.strip()
     span = find_unique_span(requirement_text, cleaned)
     return AuditCoverageItem(
-        quote=cleaned,
+        quote=requirement_text[span[0] : span[1]] if span is not None else cleaned,
         start=span[0] if span is not None else None,
         end=span[1] if span is not None else None,
         transition_names=tuple(transition_names),
@@ -192,7 +192,7 @@ def _to_finding(
     span = find_unique_span(requirement_text, cleaned)
     return AuditFinding(
         kind=kind,
-        quote=cleaned,
+        quote=requirement_text[span[0] : span[1]] if span is not None else cleaned,
         start=span[0] if span is not None else None,
         end=span[1] if span is not None else None,
         message=message.strip(),

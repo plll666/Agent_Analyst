@@ -78,7 +78,13 @@ export function ArtifactExplorer({
     retry: false,
   })
   const artifacts = list.data ?? []
-  const selected = artifacts.find((artifact) => artifact.id === selectedId) ?? artifacts[0] ?? null
+  const selected =
+    artifacts.find((artifact) => artifact.id === selectedId) ??
+    artifacts.find((artifact) => artifact.kind === 'tla_spec' && artifact.model_version_id === verification.model_version_id && (verification.property_id === null || artifact.property_id === verification.property_id)) ??
+    artifacts.find((artifact) => artifact.kind === 'tla_spec' && artifact.model_version_id === verification.model_version_id) ??
+    artifacts.find((artifact) => artifact.kind === 'tla_spec') ??
+    artifacts[0] ??
+    null
   const content = useQuery({
     queryKey: queryKeys.artifactContent(selected?.id ?? ''),
     queryFn: () => fetchArtifactContent(projectId, verification.id, selected!.id),

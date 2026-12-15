@@ -151,7 +151,7 @@ def counterexample_graph(model: BehavioralModel, trace: Counterexample) -> dict[
                 "number": step.number,
                 "node_id": current["id"],
                 "edge_id": selected_edge["id"] if selected_edge else None,
-                "changed_variables": changed,
+                "changed_variables": sorted(changed),
             }
         )
         previous = current

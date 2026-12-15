@@ -52,6 +52,12 @@ export function AppShell() {
         </div>
       </header>
 
+      {import.meta.env.VITE_ACCEPTANCE_MODE === 'true' ? (
+        <div className="border-b border-warning/25 bg-warning/5 px-4 py-2 text-center text-xs text-muted">
+          Тестовый стенд · детерминированный LLM-провайдер · настоящий TLC
+        </div>
+      ) : null}
+
       <main className="@container mx-auto flex w-full max-w-6xl flex-1 flex-col px-4 py-6 sm:px-6 lg:max-w-7xl lg:py-10 xl:max-w-page-wide xl:px-8 2xl:max-w-page-wider 2xl:px-10">
         <Outlet />
       </main>

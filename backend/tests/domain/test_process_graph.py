@@ -103,7 +103,7 @@ def test_trace_repeats_and_rejects_impossible_transition() -> None:
     assert len(graph["nodes"]) == 2
     assert graph["trace_steps"][0]["node_id"] == graph["trace_steps"][2]["node_id"]
     assert graph["trace_steps"][0]["edge_id"] is None
-    assert graph["trace_steps"][1]["changed_variables"] == {"approved": True}
+    assert graph["trace_steps"][1]["changed_variables"] == ["approved"]
     bad = trace.model_dump(mode="json")
     bad["steps"][1]["transition"] = "Finish"
     with pytest.raises(ValueError, match="TRACE_MODEL_MISMATCH"):
