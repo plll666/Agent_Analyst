@@ -205,6 +205,7 @@ export function VerificationDetails({
           projectId={projectId}
           modelId={modelVersion.id}
           verificationId={verification.id}
+          propertyResultsEnabled={verification.report_capabilities?.property_results === true}
         />
       ) : null}
       {fixProposalsEnabled &&

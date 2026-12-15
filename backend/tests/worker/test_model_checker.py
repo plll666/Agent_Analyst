@@ -186,7 +186,7 @@ def test_leaves_no_tlc_process_behind_after_timeout(tmp_path: Path) -> None:
 
     asyncio.run(_checker(tmp_path, timeout_seconds=3).check(model, _by_type(model, "invariant")))
 
-    assert _java_processes() == []
+    assert _java_processes(tmp_path) == []
 
 
 def test_reports_engine_error_when_jar_is_missing(tmp_path: Path) -> None:
@@ -246,7 +246,7 @@ def test_reports_model_invalid_for_a_broken_spec(tmp_path: Path) -> None:
     assert result.status == "MODEL_INVALID"
 
 
-def _java_processes() -> list[str]:
+def _java_processes(work_dir: Path) -> list[str]:
     """Запущенные процессы TLC: после прогона их быть не должно."""
     found = []
     for entry in Path("/proc").iterdir():
@@ -256,6 +256,10 @@ def _java_processes() -> list[str]:
             arguments = (entry / "cmdline").read_bytes().split(b"\0")
         except (FileNotFoundError, PermissionError, ProcessLookupError):
             continue
-        if b"tlc2.TLC" in arguments and Path(arguments[0].decode()).name == "java":
+        if (
+            b"tlc2.TLC" in arguments
+            and Path(arguments[0].decode()).name == "java"
+            and any(str(work_dir).encode() in argument for argument in arguments)
+        ):
             found.append(entry.name)
     return found

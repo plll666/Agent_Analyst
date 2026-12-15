@@ -7,7 +7,7 @@ import pytest
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.database.models import ModelVersion, Requirement, Verification
+from app.database.models import ModelAudit, ModelVersion, Requirement, Verification
 from app.database.session import session_scope
 from app.worker.main import _LLM_KEY, run_analysis
 from tests.agent.support import FakeLLM, cited_payload, explanation_payload
@@ -106,6 +106,22 @@ async def test_analysis_builds_model_checks_it_and_explains(
         assert version.requirement_id is not None
         assert version.document["initial"]["status"] == "Created"
         assert version.document["initial"]["cancelled"] is False
+        audit = await session.scalar(
+            select(ModelAudit).where(ModelAudit.verification_id == analysis_run)
+        )
+        assert audit is not None
+        assert audit.model_version_id == version.id
+        assert audit.payload["status"] == "PASSED"
+        assert (
+            len(
+                list(
+                    await session.scalars(
+                        select(ModelVersion).where(ModelVersion.project_id == run.project_id)
+                    )
+                )
+            )
+            == 1
+        )
 
 
 async def test_analysis_without_provider_ends_with_agent_error(

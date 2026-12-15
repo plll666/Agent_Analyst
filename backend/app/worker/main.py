@@ -38,6 +38,8 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from app.agent.auditor import AuditReport as AgentAuditReport
+from app.agent.budget import AnalysisBudget
 from app.agent.explainer import explain_result
 from app.agent.llm import LLMClient, LLMError, LLMSettings, OpenAILLMClient, client_from_env
 from app.agent.orchestrator import (
@@ -47,6 +49,7 @@ from app.agent.orchestrator import (
     generation_profile,
     run_iteration,
 )
+from app.agent.reasoning import ReasoningCapabilityState, resolve_reasoning_plan
 from app.agent.stages import (
     REASON_GATE_REJECTED,
     REASON_MODEL_INTERPRETATION_ERROR,
@@ -55,6 +58,7 @@ from app.agent.telemetry import CallTrace, active_trace
 from app.config import get_settings
 from app.database.models import RunDelivery, Verification, VerificationEvent, WorkerState
 from app.database.session import create_engine_and_sessionmaker
+from app.domain.audit import AuditReport as StoredAuditReport
 from app.domain.behavioral_model import BehavioralModel, Property
 from app.domain.explanation import summary_for
 from app.domain.stages import (
@@ -109,8 +113,8 @@ from app.worker.repository import (
     load_analysis_context,
     load_run_context,
     save_artifact_rows,
+    save_audited_model,
     save_llm_metrics,
-    save_model_version,
     save_property_result,
     save_result,
 )
@@ -324,11 +328,18 @@ async def _run_agent_iteration(
             artifacts[stored.storage_uri] = stored
         return outcome.result
 
-    async def on_model(model: BehavioralModel) -> None:
+    async def on_audit(model: BehavioralModel, report: AgentAuditReport) -> None:
         nonlocal context
-        version_id = await save_model_version(sessionmaker, context, model)
-        await attach_model_version(sessionmaker, context.verification_id, version_id)
-        context = replace(context, model_version_id=version_id)
+        payload = report.as_dict()
+        payload.pop("build_index", None)
+        payload.pop("error_detail", None)
+        stored = StoredAuditReport.model_validate(payload)
+        version_id = await save_audited_model(
+            sessionmaker, context, model, report.build_index, stored
+        )
+        if report.status == "PASSED":
+            await attach_model_version(sessionmaker, context.verification_id, version_id)
+            context = replace(context, model_version_id=version_id)
 
     async def emit_stage(event: AgentEvent) -> None:
         """Записать событие прогона в историю и связать его с текущим этапом.
@@ -403,6 +414,8 @@ async def _run_agent_iteration(
             reasoning_supported=llm["reasoning_supported"],
             max_output_tokens=llm.get("max_output_tokens"),
             token_limit_parameter=llm.get("token_limit_parameter"),
+            reasoning_adapter=llm.get("reasoning_adapter", "auto"),
+            configuration_version=llm.get("configuration_version", "1"),
         )
     owned_client = None
     if snapshot and snapshot.get("schema_version") == 2:
@@ -412,10 +425,12 @@ async def _run_agent_iteration(
             if deadline_at
             else owned_client
         )
+    saved_limits = snapshot.get("agent", {}) if snapshot else {}
     limits = CycleLimits(
-        build_attempts=settings.max_attempts,
-        max_rebuilds=MAX_REBUILDS,
-        explanation_attempts=settings.max_attempts,
+        build_attempts=saved_limits.get("build_attempts", settings.max_attempts),
+        max_rebuilds=saved_limits.get("max_rebuilds", MAX_REBUILDS),
+        explanation_attempts=saved_limits.get("explanation_attempts", settings.max_attempts),
+        audit_attempts=saved_limits.get("audit_attempts", settings.max_attempts),
     )
     generation = generation_profile(
         settings,
@@ -428,16 +443,32 @@ async def _run_agent_iteration(
 
     trace = CallTrace((snapshot or {}).get("llm", {}).get("config_id"), stored_run.reasoning_info)
     trace_marker = active_trace.set(trace)
+    info = stored_run.reasoning_info
+    reasoning_plan = None
+    if info is not None:
+        reasoning_plan = resolve_reasoning_plan(
+            requested=info.get("requested"),
+            capability_state=ReasoningCapabilityState(info["capability_state"]),
+            reasoning_effort=settings.reasoning_effort,
+            adapter_name=settings.reasoning_adapter,
+        )
+    budget = (
+        AnalysisBudget.from_deadline(deadline_at, max_output_tokens=settings.max_output_tokens)
+        if deadline_at
+        else None
+    )
     try:
         iteration = await run_iteration(
             client=client,
             requirement_text=context.requirement_text,
             check_property=check_property,
             limits=limits,
-            on_model=on_model,
+            on_audit=on_audit,
             reasoning=reasoning,
             emit_stage=emit_stage,
             generation=generation,
+            reasoning_plan=reasoning_plan,
+            budget=budget,
         )
     finally:
         try:
@@ -450,6 +481,12 @@ async def _run_agent_iteration(
             finally:
                 active_trace.reset(trace_marker)
 
+    async with session_scope(sessionmaker) as session:
+        row = await session.get(Verification, identifier, with_for_update=True)
+        assert row is not None
+        if iteration.reasoning_info is not None:
+            row.reasoning_info = iteration.reasoning_info.as_dict()
+        row.reason_code = iteration.reason_code
     if artifacts:
         await save_artifact_rows(sessionmaker, context, list(artifacts.values()))
     if storage_failed:

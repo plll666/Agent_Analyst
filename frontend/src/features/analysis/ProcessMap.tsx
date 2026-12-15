@@ -1,11 +1,20 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 
 import { Button } from '../../components/Button'
 import { apiRequest } from '../../lib/apiClient'
 import { cn } from '../../lib/cn'
+import { decodeCollection, DecodeError } from '../../lib/decode'
 import { toUserMessage } from '../../lib/errors'
 import type { ModelState } from '../../types/api'
+
+interface PropertyChoice {
+  id: string
+  property_id: string
+  model_version_id: string
+  build_index: number
+  result: { counterexample: unknown }
+}
 
 interface GraphNode {
   id: string
@@ -60,7 +69,16 @@ const decodeTrace = (value: unknown): TraceGraph => {
     !Array.isArray(value.trace_steps)
   )
     throw new Error('Некорректная трасса')
-  return graph as TraceGraph
+  const trace = value as TraceGraph
+  return {
+    ...graph,
+    trace_steps: trace.trace_steps.map((step) => ({
+      ...step,
+      changed_variables: Array.isArray(step.changed_variables)
+        ? step.changed_variables
+        : Object.keys(step.changed_variables ?? {}),
+    })),
+  }
 }
 
 const position = (index: number, total: number) => {
@@ -72,31 +90,65 @@ export function ProcessMap({
   projectId,
   modelId,
   verificationId,
+  propertyResultsEnabled,
 }: {
   projectId: string
   modelId: string
   verificationId: string
+  propertyResultsEnabled: boolean
 }) {
   const [mode, setMode] = useState<'trace' | 'full'>('trace')
+  const [selectedPropertyId, setSelectedPropertyId] = useState<string | null>(null)
+  const drag = useRef<{ x: number; y: number; left: number; top: number } | null>(null)
+  const properties = useQuery({
+    queryKey: ['property-results', verificationId],
+    queryFn: () =>
+      apiRequest(
+        `/projects/${projectId}/verifications/${verificationId}/property-results`,
+        decodeCollection((value): PropertyChoice => {
+          if (!value || typeof value !== 'object' || !('id' in value) || !('result' in value))
+            throw new DecodeError('Некорректный результат свойства')
+          return value as PropertyChoice
+        }),
+      ),
+    enabled: propertyResultsEnabled,
+    retry: false,
+  })
+  const selectedProperty =
+    properties.data?.find((item) => item.id === selectedPropertyId) ??
+    properties.data?.find(
+      (item) => item.model_version_id === modelId && item.result.counterexample,
+    ) ??
+    properties.data?.find((item) => item.model_version_id === modelId) ??
+    properties.data?.[0]
+  const selectedModelId = selectedProperty?.model_version_id ?? modelId
+  const selectedResultId = selectedProperty?.id
+  const reset = () => {
+    setStep(0)
+    setPlaying(false)
+    setSelectedNodeId(null)
+    setSelectedEdgeId(null)
+  }
   const [step, setStep] = useState(0)
   const [playing, setPlaying] = useState(false)
   const [scale, setScale] = useState(1)
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null)
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null)
   const trace = useQuery({
-    queryKey: ['trace-graph', projectId, verificationId],
+    queryKey: ['trace-graph', projectId, verificationId, selectedResultId],
     queryFn: () =>
       apiRequest(
-        `/projects/${projectId}/verifications/${verificationId}/counterexample-graph`,
+        `/projects/${projectId}/verifications/${verificationId}/counterexample-graph${selectedResultId ? `?property_result_id=${encodeURIComponent(selectedResultId)}` : ''}`,
         decodeTrace,
       ),
+    enabled: !propertyResultsEnabled || properties.isSuccess,
     retry: false,
   })
   const full = useQuery({
-    queryKey: ['process-graph', projectId, modelId],
+    queryKey: ['process-graph', projectId, selectedModelId],
     queryFn: () =>
       apiRequest(
-        `/projects/${projectId}/models/${modelId}/process-graph?max_nodes=200&max_edges=500`,
+        `/projects/${projectId}/models/${selectedModelId}/process-graph?max_nodes=200&max_edges=500`,
         decodeGraph,
       ),
     enabled: mode === 'full',
@@ -159,6 +211,26 @@ export function ProcessMap({
           </Button>
         </div>
       </div>
+      {properties.data?.length ? (
+        <label className="mt-4 flex flex-wrap items-center gap-3 text-xs text-subtle">
+          Свойство и сборка
+          <select
+            aria-label="Свойство карты"
+            className="rounded-field border border-line bg-surface px-3 py-2 text-fg"
+            value={selectedResultId ?? ''}
+            onChange={(event) => {
+              setSelectedPropertyId(event.target.value)
+              reset()
+            }}
+          >
+            {properties.data.map((item) => (
+              <option key={item.id} value={item.id}>
+                {item.property_id} · сборка {item.build_index}
+              </option>
+            ))}
+          </select>
+        </label>
+      ) : null}
       {mode === 'full' && full.data?.truncated && (
         <p className="mt-4 rounded-field border border-warning/30 px-3 py-2 text-xs text-muted">
           Карта усечена по лимиту {full.data.truncation_reason ?? 'размера'}; это не меняет
@@ -227,14 +299,46 @@ export function ProcessMap({
                 >
                   Вперёд
                 </Button>
-                <Button size="sm" variant="secondary" onClick={() => setPlaying((value) => !value)}>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => setPlaying((value) => !value)}
+                  disabled={window.matchMedia('(prefers-reduced-motion: reduce)').matches}
+                >
                   {playing ? 'Пауза' : 'Пуск'}
+                </Button>
+                <Button size="sm" variant="subtle" onClick={reset}>
+                  Сброс
                 </Button>
               </div>
             )}
           </div>
           <div
-            className="mt-3 overflow-auto rounded-field border border-line bg-[#10151c]"
+            className="mt-3 max-h-[34rem] touch-none overflow-auto rounded-field border border-line bg-[#10151c]"
+            onPointerDown={(event) => {
+              if ((event.target as Element).closest('[data-graph-interactive]')) return
+              const el = event.currentTarget
+              drag.current = {
+                x: event.clientX,
+                y: event.clientY,
+                left: el.scrollLeft,
+                top: el.scrollTop,
+              }
+              el.setPointerCapture(event.pointerId)
+            }}
+            onPointerMove={(event) => {
+              const start = drag.current
+              if (start) {
+                event.currentTarget.scrollLeft = start.left + start.x - event.clientX
+                event.currentTarget.scrollTop = start.top + start.y - event.clientY
+              }
+            }}
+            onPointerUp={() => {
+              drag.current = null
+            }}
+            onPointerCancel={() => {
+              drag.current = null
+            }}
             aria-label="Граф состояний"
           >
             <svg
@@ -270,6 +374,7 @@ export function ProcessMap({
                 return (
                   <g
                     key={edge.id}
+                    data-graph-interactive
                     onClick={() => setSelectedEdgeId(edge.id)}
                     className="cursor-pointer"
                   >
@@ -311,6 +416,7 @@ export function ProcessMap({
                 return (
                   <g
                     key={node.id}
+                    data-graph-interactive
                     className="cursor-pointer"
                     onClick={() => setSelectedNodeId(node.id)}
                   >
@@ -381,7 +487,11 @@ export function ProcessMap({
                 <button
                   key={`${item.number}-${index}`}
                   type="button"
-                  onClick={() => setStep(index)}
+                  onClick={() => {
+                    setStep(index)
+                    setSelectedNodeId(null)
+                    setSelectedEdgeId(null)
+                  }}
                   className={cn(
                     'size-8 rounded-full border font-mono text-xs transition-colors',
                     index === step

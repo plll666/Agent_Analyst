@@ -83,6 +83,7 @@ class CheckProperty(Protocol):
 
 
 ModelHandler = Callable[[BehavioralModel], Awaitable[None]]
+AuditHandler = Callable[[BehavioralModel, AuditReport], Awaitable[None]]
 
 _STAGE_MESSAGE_LIMIT = 240
 
@@ -161,6 +162,7 @@ class CycleState(TypedDict, total=False):
     check_property: CheckProperty
     limits: CycleLimits
     on_model: ModelHandler | None
+    on_audit: AuditHandler | None
     reasoning: bool | None
     reasoning_plan: ReasoningPlan
     emit_stage: StageEmitter | None
@@ -191,6 +193,7 @@ async def run_iteration(
     check_property: CheckProperty,
     limits: CycleLimits | None = None,
     on_model: ModelHandler | None = None,
+    on_audit: AuditHandler | None = None,
     reasoning: bool | None = None,
     emit_stage: StageEmitter | None = None,
     generation: GenerationProfile | None = None,
@@ -206,6 +209,7 @@ async def run_iteration(
         check_property: Как проверить одно свойство движком.
         limits: Границы итерации; от ``max_rebuilds`` зависит форма графа.
         on_model: Callback после прохождения ворот и аудита (до проверки TLC).
+        on_audit: Сохранение каждой проверенной сборки и отчёта до продолжения графа.
         reasoning: Рассуждать ли модели до ответа; ``None`` — политика по
             умолчанию.
         emit_stage: Callback событий этапов и перестроений.
@@ -234,6 +238,7 @@ async def run_iteration(
         "check_property": check_property,
         "limits": bounds,
         "on_model": on_model,
+        "on_audit": on_audit,
         "reasoning": effective_flag,
         "reasoning_plan": plan,
         "emit_stage": emit_stage,
@@ -579,10 +584,14 @@ async def _audit(state: CycleState, *, attempt: int) -> dict[str, Any]:
             reason_code=REASON_REASONING_UNSUPPORTED,
             message=_short(str(error)),
         )
+        report = audit_error_report(str(error), build_index=attempt)
+        audit_handler = state.get("on_audit")
+        if audit_handler is not None:
+            await audit_handler(model, report)
         return {
             "model": None,
             "problems": [*previous, str(error)],
-            "audit_reports": [*reports, audit_error_report(str(error), build_index=attempt)],
+            "audit_reports": [*reports, report],
             "reason_code": REASON_REASONING_UNSUPPORTED,
             "route": ROUTE_TO_FAIL,
         }
@@ -598,14 +607,21 @@ async def _audit(state: CycleState, *, attempt: int) -> dict[str, Any]:
             reason_code=REASON_AUDIT_ERROR,
             message=_short(detail),
         )
+        report = audit_error_report(detail, build_index=attempt)
+        audit_handler = state.get("on_audit")
+        if audit_handler is not None:
+            await audit_handler(model, report)
         return {
             "model": None,
             "problems": [*previous, detail],
-            "audit_reports": [*reports, audit_error_report(detail, build_index=attempt)],
+            "audit_reports": [*reports, report],
             "reason_code": REASON_AUDIT_ERROR,
             "route": ROUTE_TO_FAIL,
         }
 
+    audit_handler = state.get("on_audit")
+    if audit_handler is not None:
+        await audit_handler(model, report)
     reports.append(report)
     if report.status == "PASSED":
         await reporter.finish(stage_id, state="SUCCEEDED", message="Аудит модели пройден")

@@ -12,6 +12,7 @@ from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agent.capabilities import ReasoningCapability, detect_reasoning
+from app.agent.errors import ReasoningUnsupportedError
 from app.agent.llm import (
     LLMConfigurationError,
     LLMError,
@@ -19,6 +20,12 @@ from app.agent.llm import (
     LLMResponseError,
     LLMSettings,
     client_from_env,
+)
+from app.agent.reasoning import (
+    ReasoningCapabilityState,
+    ReasoningConfirmation,
+    ReasoningInfo,
+    resolve_reasoning_plan,
 )
 from app.api.projects import _owned_project
 from app.auth import get_current_user
@@ -501,6 +508,8 @@ async def start_analysis(
     capability = await _assert_reasoning_supported(payload.reasoning)
     info, sent_reasoning = _resolve_reasoning(payload.reasoning, capability)
     snapshot = bind_input(analysis_config_snapshot(payload.reasoning), project_id, requirement)
+    snapshot["llm"]["reasoning_provider_parameters"] = info["provider_parameters"]
+    snapshot["llm"]["reasoning_capability_state"] = info["capability_state"]
     snapshot["llm"]["send_reasoning"] = sent_reasoning
     snapshot["llm"]["reasoning_effort"] = info["provider_parameters"].get("reasoning_effort")
     input_key = analysis_input_key(
@@ -642,6 +651,8 @@ async def answer_analysis(
     if clarified is None:
         raise ApiError(404, NOT_FOUND, "Проект не найден")
     snapshot = bind_input(analysis_config_snapshot(record.reasoning), project_id, clarified)
+    snapshot["llm"]["reasoning_provider_parameters"] = info["provider_parameters"]
+    snapshot["llm"]["reasoning_capability_state"] = info["capability_state"]
     snapshot["llm"]["send_reasoning"] = sent_reasoning
     snapshot["llm"]["reasoning_effort"] = info["provider_parameters"].get("reasoning_effort")
     pending = await runs.create_pending_verification(
@@ -688,32 +699,25 @@ def _resolve_reasoning(
     requested: bool | None, capability: ReasoningCapability
 ) -> tuple[dict[str, Any], bool | None]:
     """Apply server default policy; unknown modes keep provider defaults only for null selection."""
-    effective = (
-        requested
-        if requested is not None
-        else True
-        if capability.available is True
-        else False
-        if capability.available is False
-        else None
+    settings = LLMSettings.from_env()
+    try:
+        plan = resolve_reasoning_plan(
+            requested=requested,
+            capability_state=capability.state or ReasoningCapabilityState.UNKNOWN,
+            reasoning_effort=settings.reasoning_effort,
+            adapter_name=settings.reasoning_adapter,
+        )
+    except ReasoningUnsupportedError as error:
+        raise ApiError(422, "REASONING_UNSUPPORTED", str(error)) from error
+    info = ReasoningInfo(
+        requested=requested,
+        effective_mode=plan.effective_mode,
+        capability_state=plan.capability_state,
+        confirmation=ReasoningConfirmation.UNKNOWN,
+        provider_parameters=plan.provider_parameters,
     )
-    sent = None if capability.available is False else effective
-    parameters = (
-        {"reasoning_effort": LLMSettings.from_env().reasoning_effort if sent else "none"}
-        if sent is not None
-        else {}
-    )
-    return {
-        "requested": requested,
-        "effective_mode": "ON"
-        if effective
-        else "OFF"
-        if effective is False
-        else "PROVIDER_DEFAULT",
-        "capability_state": capability.state,
-        "confirmation": "UNKNOWN",
-        "provider_parameters": parameters,
-    }, sent
+    sent = None if not plan.provider_parameters else plan.effective_mode.value == "ON"
+    return info.as_dict(), sent
 
 
 @router.get("/llm/capabilities")
@@ -868,7 +872,12 @@ async def _verification_resource(
         if saved.get("kind") == "analysis" and saved.get("llm", {}).get(
             "config_id"
         ) == current_config.get("llm", {}).get("config_id"):
-            for field in ("send_reasoning", "reasoning_effort"):
+            for field in (
+                "send_reasoning",
+                "reasoning_effort",
+                "reasoning_provider_parameters",
+                "reasoning_capability_state",
+            ):
                 current_config["llm"][field] = saved["llm"].get(field)
         configuration = "MATCH" if saved == current_config else "DIFFERENT"
     payload["freshness"] = {
