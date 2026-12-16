@@ -1,0 +1,444 @@
+{
+  "initial": {
+    "stage": "received",
+    "already_loaded": "not_checked",
+    "validation_result": "not_checked"
+  },
+  "variables": [
+    {
+      "name": "stage",
+      "type": "enum",
+      "values": [
+        "received",
+        "checking_loaded",
+        "loading",
+        "validating",
+        "sending_result",
+        "done"
+      ],
+      "description": "Этап обработки файла",
+      "source_reference": "Постановка на DAG № 1"
+    },
+    {
+      "name": "already_loaded",
+      "type": "enum",
+      "values": [
+        "not_checked",
+        "yes",
+        "no"
+      ],
+      "description": "Результат проверки факта загрузки файла",
+      "source_reference": "Проверяем, загружался ли файл ранее."
+    },
+    {
+      "name": "validation_result",
+      "type": "enum",
+      "values": [
+        "not_checked",
+        "passed",
+        "failed"
+      ],
+      "description": "Результат валидации файла",
+      "source_reference": "Проверяем загруженный файл на соответствие заданным бизнес-правилам."
+    }
+  ],
+  "properties": [
+    {
+      "id": "P1",
+      "type": "reachable",
+      "expression": {
+        "and": [
+          {
+            "eq": [
+              {
+                "var": "stage"
+              },
+              "done"
+            ]
+          },
+          {
+            "eq": [
+              {
+                "var": "already_loaded"
+              },
+              "yes"
+            ]
+          }
+        ]
+      },
+      "description": "Ветка уже загруженного файла достижима и завершает работу",
+      "source_reference": "Если файл уже загружался — отправляем статус об успешной загрузке файла"
+    },
+    {
+      "id": "P2",
+      "type": "reachable",
+      "expression": {
+        "and": [
+          {
+            "eq": [
+              {
+                "var": "stage"
+              },
+              "done"
+            ]
+          },
+          {
+            "eq": [
+              {
+                "var": "validation_result"
+              },
+              "failed"
+            ]
+          }
+        ]
+      },
+      "description": "Ветка неуспешной валидации достижима и завершает работу",
+      "source_reference": "Если валидация неуспешна — отправляем сообщение об ошибке."
+    },
+    {
+      "id": "P3",
+      "type": "forbidden_state",
+      "expression": {
+        "and": [
+          {
+            "eq": [
+              {
+                "var": "stage"
+              },
+              "done"
+            ]
+          },
+          {
+            "eq": [
+              {
+                "var": "already_loaded"
+              },
+              "no"
+            ]
+          },
+          {
+            "eq": [
+              {
+                "var": "validation_result"
+              },
+              "not_checked"
+            ]
+          }
+        ]
+      },
+      "description": "Нельзя завершить обработку после загрузки файла без выполненной валидации",
+      "source_reference": "Завершаем обработку после отправки статуса об успешной загрузке или"
+    }
+  ],
+  "transitions": [
+    {
+      "name": "ReceiveTechnicalId",
+      "guard": {
+        "eq": [
+          {
+            "var": "stage"
+          },
+          "received"
+        ]
+      },
+      "effects": [
+        {
+          "set": [
+            "stage",
+            "checking_loaded"
+          ]
+        }
+      ],
+      "description": "Получение технического идентификатора файла из интеграционного сообщения",
+      "source_reference": "Из интеграционного сообщения получаем технический ID файла."
+    },
+    {
+      "name": "CheckAlreadyLoadedYes",
+      "guard": {
+        "and": [
+          {
+            "eq": [
+              {
+                "var": "stage"
+              },
+              "checking_loaded"
+            ]
+          },
+          {
+            "eq": [
+              {
+                "var": "already_loaded"
+              },
+              "not_checked"
+            ]
+          }
+        ]
+      },
+      "effects": [
+        {
+          "set": [
+            "already_loaded",
+            "yes"
+          ]
+        },
+        {
+          "set": [
+            "stage",
+            "sending_result"
+          ]
+        }
+      ],
+      "description": "Файл уже загружался ранее",
+      "source_reference": "Если файл уже загружался — отправляем статус об успешной загрузке файла"
+    },
+    {
+      "name": "CheckAlreadyLoadedNo",
+      "guard": {
+        "and": [
+          {
+            "eq": [
+              {
+                "var": "stage"
+              },
+              "checking_loaded"
+            ]
+          },
+          {
+            "eq": [
+              {
+                "var": "already_loaded"
+              },
+              "not_checked"
+            ]
+          }
+        ]
+      },
+      "effects": [
+        {
+          "set": [
+            "already_loaded",
+            "no"
+          ]
+        },
+        {
+          "set": [
+            "stage",
+            "loading"
+          ]
+        }
+      ],
+      "description": "Файл не загружался ранее",
+      "source_reference": "Если файл не загружался — переходим к загрузке файла."
+    },
+    {
+      "name": "LoadFile",
+      "guard": {
+        "and": [
+          {
+            "eq": [
+              {
+                "var": "stage"
+              },
+              "loading"
+            ]
+          },
+          {
+            "eq": [
+              {
+                "var": "already_loaded"
+              },
+              "no"
+            ]
+          }
+        ]
+      },
+      "effects": [
+        {
+          "set": [
+            "stage",
+            "validating"
+          ]
+        }
+      ],
+      "description": "Загрузка файла, если он не был загружен ранее",
+      "source_reference": "Выполняем загрузку файла, если он не был загружен ранее."
+    },
+    {
+      "name": "ValidatePassed",
+      "guard": {
+        "and": [
+          {
+            "eq": [
+              {
+                "var": "stage"
+              },
+              "validating"
+            ]
+          },
+          {
+            "eq": [
+              {
+                "var": "validation_result"
+              },
+              "not_checked"
+            ]
+          }
+        ]
+      },
+      "effects": [
+        {
+          "set": [
+            "validation_result",
+            "passed"
+          ]
+        },
+        {
+          "set": [
+            "stage",
+            "sending_result"
+          ]
+        }
+      ],
+      "description": "Валидация файла успешна",
+      "source_reference": "Если валидация успешна — отправляем статус об успешной загрузке файла."
+    },
+    {
+      "name": "ValidateFailed",
+      "guard": {
+        "and": [
+          {
+            "eq": [
+              {
+                "var": "stage"
+              },
+              "validating"
+            ]
+          },
+          {
+            "eq": [
+              {
+                "var": "validation_result"
+              },
+              "not_checked"
+            ]
+          }
+        ]
+      },
+      "effects": [
+        {
+          "set": [
+            "validation_result",
+            "failed"
+          ]
+        },
+        {
+          "set": [
+            "stage",
+            "sending_result"
+          ]
+        }
+      ],
+      "description": "Валидация файла неуспешна",
+      "source_reference": "Если валидация неуспешна — отправляем сообщение об ошибке."
+    },
+    {
+      "name": "SendSuccessForAlreadyLoaded",
+      "guard": {
+        "and": [
+          {
+            "eq": [
+              {
+                "var": "stage"
+              },
+              "sending_result"
+            ]
+          },
+          {
+            "eq": [
+              {
+                "var": "already_loaded"
+              },
+              "yes"
+            ]
+          }
+        ]
+      },
+      "effects": [
+        {
+          "set": [
+            "stage",
+            "done"
+          ]
+        }
+      ],
+      "description": "Отправка статуса об успешной загрузке для уже загруженного файла",
+      "source_reference": "отправляем статус об успешной загрузке файла"
+    },
+    {
+      "name": "SendSuccessAfterValidation",
+      "guard": {
+        "and": [
+          {
+            "eq": [
+              {
+                "var": "stage"
+              },
+              "sending_result"
+            ]
+          },
+          {
+            "eq": [
+              {
+                "var": "validation_result"
+              },
+              "passed"
+            ]
+          }
+        ]
+      },
+      "effects": [
+        {
+          "set": [
+            "stage",
+            "done"
+          ]
+        }
+      ],
+      "description": "Отправка статуса об успешной загрузке после успешной валидации",
+      "source_reference": "Если валидация успешна — отправляем статус об успешной загрузке файла."
+    },
+    {
+      "name": "SendErrorAfterValidation",
+      "guard": {
+        "and": [
+          {
+            "eq": [
+              {
+                "var": "stage"
+              },
+              "sending_result"
+            ]
+          },
+          {
+            "eq": [
+              {
+                "var": "validation_result"
+              },
+              "failed"
+            ]
+          }
+        ]
+      },
+      "effects": [
+        {
+          "set": [
+            "stage",
+            "done"
+          ]
+        }
+      ],
+      "description": "Отправка сообщения об ошибке после неуспешной валидации",
+      "source_reference": "Если валидация неуспешна — отправляем сообщение об ошибке."
+    }
+  ]
+}

@@ -1,0 +1,62 @@
+[
+  {
+    "screenshot": "dag-input.png",
+    "crop": "dag-input-detail.png",
+    "crop_box": [
+      314,
+      312,
+      938,
+      810
+    ],
+    "source_sha256": "8a691f99c5af7663ac4e49a58c2ea41af73c0d4a26499ad1c136e8536a3ccfc3",
+    "crop_sha256": "d42f43679fda4cfa9711089932d4f36c0b4929115f0ec983399d75fa18f33180"
+  },
+  {
+    "screenshot": "dag-report.png",
+    "crop": "dag-report-detail.png",
+    "crop_box": [
+      24,
+      312,
+      618,
+      716
+    ],
+    "source_sha256": "18480ecb6df303d2aa7bfa261a6c595b36582b10e374b2dd2d3f6ad233b49d03",
+    "crop_sha256": "ac77c3832ad62856d5f856a7d0aa8aa11edc6c5c26c9d45467cdc6c5d85c74e6"
+  },
+  {
+    "screenshot": "dag-properties.png",
+    "crop": "dag-properties-detail.png",
+    "crop_box": [
+      24,
+      295,
+      939,
+      531
+    ],
+    "source_sha256": "202ca973a42887473c88b2b162895a703a23b12c9e6868f2e0c51ee62f3f6fbf",
+    "crop_sha256": "1911104c0be7b6f11ef5996eac931282063c6fc1fb838ef5a832c473ff3c7c71"
+  },
+  {
+    "screenshot": "dag-graph-full.png",
+    "crop": "dag-graph-detail.png",
+    "crop_box": [
+      44,
+      222,
+      918,
+      635
+    ],
+    "source_sha256": "c36ea26913477edfe0f50357e70cdab9f4018653ba6f28542e188ceedb6fd7a9",
+    "crop_sha256": "c50fb991afe420544638657995bb1c3b77be1b10d384ac367f0166d1599e93a7"
+  },
+  {
+    "screenshot": "dag-tla.png",
+    "crop": "dag-tla-detail.png",
+    "crop_box": [
+      25,
+      230,
+      938,
+      664
+    ],
+    "source_sha256": "0cd36a77d5e205f6648e050b1381c8484595abe0a80f2773280e3cdeb72ae225",
+    "crop_sha256": "65804143736174a1e4273c29cd6eb0ed475f931b75560ef4efe341a1749fc44e"
+  }
+]

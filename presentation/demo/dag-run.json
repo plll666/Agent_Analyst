@@ -1,0 +1,329 @@
+{
+  "source_filename": "пример 1 на DAG.pdf",
+  "source_sha256": "f7f2f7459c1e9b06fc475b708560641e1d6864392b07ee31df2d1b24070022ca",
+  "source_unchanged": true,
+  "project_id": "34cb4a74-339e-4b55-8ec9-5fa679ce098a",
+  "verification_id": "406d9089-841d-43f8-840d-b7be94ff1fcb",
+  "model_version_id": "bc9167b1-fda0-4234-b4c9-903a275d2636",
+  "status": "PROPERTY_HOLDS",
+  "llm_model": "deepseek-v4.1-flash",
+  "reasoning": false,
+  "prompts": {
+    "audit": "audit-2026-12-16.4",
+    "modeling": "modeling-2026-12-16.4",
+    "explanation": "explanation-2026-12-16.3"
+  },
+  "started_at": "2026-12-16T11:04:17.927667+00:00",
+  "finished_at": "2026-12-16T11:05:04.431044+00:00",
+  "tlc_version": "2.19",
+  "graph_nodes": 10,
+  "graph_edges": 9,
+  "graph_acyclic": true,
+  "graph_truncated": false,
+  "properties": [
+    {
+      "id": "730fa802-96b4-5ddd-9360-fd2e7e321fc4",
+      "build_index": 1,
+      "model_version_id": "bc9167b1-fda0-4234-b4c9-903a275d2636",
+      "property_id": "P1",
+      "description": "Ветка уже загруженного файла достижима и завершает работу",
+      "artifact_ids": [
+        "40147918-6d64-5dee-b511-9442651b6273",
+        "1fb3f9a4-077c-5de5-8d54-44827a8d1fe4",
+        "47265b4c-55d8-5029-8d47-733b1281071b"
+      ],
+      "result": {
+        "engine": "TLC",
+        "status": "PROPERTY_HOLDS",
+        "statistics": {
+          "depth": 6,
+          "distinct_states": 10,
+          "states_generated": 10
+        },
+        "duration_ms": 2306,
+        "property_id": "P1",
+        "engine_version": "2.19"
+      },
+      "explanation": null
+    },
+    {
+      "id": "ff29dc21-92b9-50e6-8cf8-2d1fc38dae00",
+      "build_index": 1,
+      "model_version_id": "bc9167b1-fda0-4234-b4c9-903a275d2636",
+      "property_id": "P2",
+      "description": "Ветка неуспешной валидации достижима и завершает работу",
+      "artifact_ids": [
+        "823d26a2-1ed8-559e-b816-25af075d78ec",
+        "9a81d869-31c4-5052-a542-e651f04b5d9d",
+        "69283494-1804-5189-9791-c121a3806f12"
+      ],
+      "result": {
+        "engine": "TLC",
+        "status": "PROPERTY_HOLDS",
+        "statistics": {
+          "depth": 6,
+          "distinct_states": 10,
+          "states_generated": 10
+        },
+        "duration_ms": 2076,
+        "property_id": "P2",
+        "engine_version": "2.19"
+      },
+      "explanation": null
+    },
+    {
+      "id": "2b041532-5529-53d1-925e-94317737cfb5",
+      "build_index": 1,
+      "model_version_id": "bc9167b1-fda0-4234-b4c9-903a275d2636",
+      "property_id": "P3",
+      "description": "Нельзя завершить обработку после загрузки файла без выполненной валидации",
+      "artifact_ids": [
+        "f286d77e-206e-5eca-a220-727f4abe962c",
+        "14574ddc-3743-57c2-8514-6048e239b8ac",
+        "d4a2a693-5bea-539a-986b-4df53c8340e5"
+      ],
+      "result": {
+        "engine": "TLC",
+        "status": "PROPERTY_HOLDS",
+        "statistics": {
+          "depth": 6,
+          "distinct_states": 10,
+          "states_generated": 10
+        },
+        "duration_ms": 2081,
+        "property_id": "P3",
+        "engine_version": "2.19"
+      },
+      "explanation": null
+    }
+  ],
+  "audits": [
+    {
+      "status": "REJECTED",
+      "coverage": [
+        {
+          "end": 200,
+          "quote": "Проверяем, загружался ли файл ранее.",
+          "start": 164,
+          "property_ids": [],
+          "transition_names": [
+            "CheckLoaded"
+          ]
+        },
+        {
+          "end": 275,
+          "quote": "Если файл уже загружался — отправляем статус об успешной загрузке файла",
+          "start": 204,
+          "property_ids": [],
+          "transition_names": [
+            "AlreadyLoadedSuccess"
+          ]
+        },
+        {
+          "end": 353,
+          "quote": "Если файл не загружался — переходим к загрузке файла.",
+          "start": 300,
+          "property_ids": [],
+          "transition_names": [
+            "NotLoadedProceed"
+          ]
+        },
+        {
+          "end": 429,
+          "quote": "Выполняем загрузку файла, если он не был загружен ранее.",
+          "start": 373,
+          "property_ids": [],
+          "transition_names": [
+            "LoadFile"
+          ]
+        },
+        {
+          "end": 518,
+          "quote": "Проверяем загруженный файл на соответствие заданным бизнес-правилам.",
+          "start": 450,
+          "property_ids": [],
+          "transition_names": [
+            "ValidateSuccess",
+            "ValidateFailure"
+          ]
+        },
+        {
+          "end": 626,
+          "quote": "Если валидация успешна — отправляем статус об успешной загрузке файла.",
+          "start": 556,
+          "property_ids": [
+            "P1"
+          ],
+          "transition_names": [
+            "ValidateSuccess"
+          ]
+        },
+        {
+          "end": 688,
+          "quote": "Если валидация неуспешна — отправляем сообщение об ошибке.",
+          "start": 630,
+          "property_ids": [
+            "P2"
+          ],
+          "transition_names": [
+            "ValidateFailure"
+          ]
+        },
+        {
+          "end": 778,
+          "quote": "Завершаем обработку после отправки статуса об успешной загрузке или",
+          "start": 711,
+          "property_ids": [
+            "P3"
+          ],
+          "transition_names": [
+            "AlreadyLoadedSuccess",
+            "ValidateSuccess",
+            "ValidateFailure"
+          ]
+        }
+      ],
+      "findings": [
+        {
+          "end": 275,
+          "kind": "UNCOVERED_RULE",
+          "quote": "Если файл уже загружался — отправляем статус об успешной загрузке файла",
+          "start": 204,
+          "message": "Ветка «файл уже загружался» недостижима: initial задаёт already_loaded=false, и ни один переход не изменяет already_loaded, поэтому AlreadyLoadedSuccess никогда не сработает. Явно описанный результат проверки загрузки заблокирован."
+        },
+        {
+          "end": 778,
+          "kind": "UNCOVERED_RULE",
+          "quote": "Завершаем обработку после отправки статуса об успешной загрузке или",
+          "start": 711,
+          "message": "Свойство P3 (forbidden_state) запрещает состояние stage=done при validation_result=not_checked, но ветка AlreadyLoadedSuccess завершает работу без валидации, что явно разрешено текстом. Свойство искажает правило."
+        }
+      ],
+      "assumptions": [
+        "Технический ID файла считается полученным до начала обработки (initial file_id=present), отдельный переход получения ID не моделируется.",
+        "Отправка статуса/сообщения не моделируется отдельным действием, а выражается переходом в stage=done."
+      ],
+      "limitations": [
+        "Модель не различает отправку статуса об успешной загрузке при уже загруженном файле и при успешной валидации — оба случая ведут в done.",
+        "Внешние интеграционные сообщения и фактические отправки статусов не выражаются в выбранной модели состояний."
+      ],
+      "audit_prompt_version": "audit-2026-12-16.4",
+      "build_index": 0,
+      "model_version_id": "93d3cbec-e21e-4b48-bfbb-355bea307e80",
+      "requirement_id": "4f761d37-96ee-484d-8482-3078d0669304"
+    },
+    {
+      "status": "PASSED",
+      "coverage": [
+        {
+          "end": 129,
+          "quote": "Из интеграционного сообщения получаем технический ID файла.",
+          "start": 70,
+          "property_ids": [],
+          "transition_names": [
+            "ReceiveTechnicalId"
+          ]
+        },
+        {
+          "end": 200,
+          "quote": "Проверяем, загружался ли файл ранее.",
+          "start": 164,
+          "property_ids": [],
+          "transition_names": [
+            "CheckAlreadyLoadedYes",
+            "CheckAlreadyLoadedNo"
+          ]
+        },
+        {
+          "end": 275,
+          "quote": "Если файл уже загружался — отправляем статус об успешной загрузке файла",
+          "start": 204,
+          "property_ids": [
+            "P1"
+          ],
+          "transition_names": [
+            "CheckAlreadyLoadedYes",
+            "SendSuccessForAlreadyLoaded"
+          ]
+        },
+        {
+          "end": 353,
+          "quote": "Если файл не загружался — переходим к загрузке файла.",
+          "start": 300,
+          "property_ids": [],
+          "transition_names": [
+            "CheckAlreadyLoadedNo",
+            "LoadFile"
+          ]
+        },
+        {
+          "end": 429,
+          "quote": "Выполняем загрузку файла, если он не был загружен ранее.",
+          "start": 373,
+          "property_ids": [],
+          "transition_names": [
+            "LoadFile"
+          ]
+        },
+        {
+          "end": 518,
+          "quote": "Проверяем загруженный файл на соответствие заданным бизнес-правилам.",
+          "start": 450,
+          "property_ids": [],
+          "transition_names": [
+            "ValidatePassed",
+            "ValidateFailed"
+          ]
+        },
+        {
+          "end": 626,
+          "quote": "Если валидация успешна — отправляем статус об успешной загрузке файла.",
+          "start": 556,
+          "property_ids": [],
+          "transition_names": [
+            "ValidatePassed",
+            "SendSuccessAfterValidation"
+          ]
+        },
+        {
+          "end": 688,
+          "quote": "Если валидация неуспешна — отправляем сообщение об ошибке.",
+          "start": 630,
+          "property_ids": [
+            "P2"
+          ],
+          "transition_names": [
+            "ValidateFailed",
+            "SendErrorAfterValidation"
+          ]
+        },
+        {
+          "end": 778,
+          "quote": "Завершаем обработку после отправки статуса об успешной загрузке или",
+          "start": 711,
+          "property_ids": [
+            "P3"
+          ],
+          "transition_names": [
+            "SendSuccessForAlreadyLoaded",
+            "SendSuccessAfterValidation",
+            "SendErrorAfterValidation"
+          ]
+        }
+      ],
+      "findings": [],
+      "assumptions": [
+        "Ветка «файл уже загружался» не проходит валидацию, так как в тексте валидация описана только для загруженного файла (шаг 04 после шага 03).",
+        "Отправка статуса/ошибки моделируется как переход в состояние done, без отдельного состояния отправки."
+      ],
+      "limitations": [
+        "Модель не различает отправку статуса об успешной загрузке для уже загруженного файла и после успешной валидации по типу сообщения, только по контексту already_loaded/validation_result.",
+        "Внешние эффекты отправки сообщений не детализированы (только смена этапа)."
+      ],
+      "audit_prompt_version": "audit-2026-12-16.4",
+      "build_index": 1,
+      "model_version_id": "bc9167b1-fda0-4234-b4c9-903a275d2636",
+      "requirement_id": "4f761d37-96ee-484d-8482-3078d0669304"
+    }
+  ]
+}
