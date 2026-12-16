@@ -240,8 +240,8 @@ async def test_finalize_stale_does_not_overwrite_terminal(
                 business_summary=summary_for(VerificationStatus.PROPERTY_HOLDS),
             )
         )
-    row = await session.get(Verification, queued_run.verification_id)
-    assert row is not None
+        row = await session.get(Verification, queued_run.verification_id)
+        assert row is not None
 
     closed = await _finalize_stale(sessions, row)
 

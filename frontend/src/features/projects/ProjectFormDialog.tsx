@@ -75,7 +75,7 @@ export function ProjectFormDialog({ open, project, onClose }: ProjectFormDialogP
       title={isEditing ? 'Настройки проекта' : 'Новый проект'}
       description={
         isEditing
-          ? 'Название и описание видны только вам'
+          ? 'Название и описание будут видны участникам проекта'
           : 'Один проект — один анализируемый модуль'
       }
       footer={

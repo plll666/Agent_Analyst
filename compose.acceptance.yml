@@ -1,0 +1,40 @@
+name: agent-analyst-acceptance
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: test-only
+      POSTGRES_DB: analyst_test
+    ports: ["127.0.0.1:55434:5432"]
+    volumes: ["acceptance-postgres:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    ports: ["127.0.0.1:56384:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      retries: 20
+
+  minio:
+    build: ./infrastructure/minio
+    image: agent-analyst-minio:2025-10-15
+    environment:
+      MINIO_ROOT_USER: acceptance
+      MINIO_ROOT_PASSWORD: acceptance-test-only
+    command: ["server", "/data"]
+    ports: ["127.0.0.1:59000:9000"]
+    volumes: ["acceptance-minio:/data"]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://localhost:9000/minio/health/live"]
+      interval: 2s
+      retries: 30
+
+volumes:
+  acceptance-postgres:
+  acceptance-minio:

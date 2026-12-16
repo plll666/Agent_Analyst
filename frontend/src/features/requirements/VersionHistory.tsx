@@ -83,6 +83,11 @@ export function VersionHistory({ versions, selectedId, onSelect }: VersionHistor
                   ) : null}
                 </span>
                 <span className="text-xs text-subtle">{formatDateTime(version.created_at)}</span>
+                {version.created_by ? (
+                  <span className="text-xs text-subtle">
+                    {version.created_by.display_name ?? version.created_by.id.slice(0, 8)}
+                  </span>
+                ) : null}
                 <span className="line-clamp-1 text-xs text-muted">{version.raw_text}</span>
               </button>
             </li>

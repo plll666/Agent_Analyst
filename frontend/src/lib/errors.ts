@@ -3,12 +3,22 @@ import { API_ERROR_CODES } from '../types/api'
 export class ApiError extends Error {
   readonly status: number
   readonly code: string
+  readonly requestId: string | null
+  readonly retryAfterSeconds: number | null
 
-  constructor(status: number, code: string, message: string) {
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    requestId: string | null = null,
+    retryAfterSeconds: number | null = null,
+  ) {
     super(message)
     this.name = 'ApiError'
     this.status = status
     this.code = code
+    this.requestId = requestId
+    this.retryAfterSeconds = retryAfterSeconds
   }
 
   get isUnauthenticated(): boolean {
@@ -25,7 +35,7 @@ export const NETWORK_ERROR_MESSAGE =
 
 export const toUserMessage = (error: unknown): string => {
   if (error instanceof ApiError) {
-    return error.message
+    return `${error.message}${error.retryAfterSeconds === null ? '' : ` Повторите через ${error.retryAfterSeconds} с.`}${error.requestId === null ? '' : ` Номер обращения: ${error.requestId}`}`
   }
 
   if (error instanceof Error) {

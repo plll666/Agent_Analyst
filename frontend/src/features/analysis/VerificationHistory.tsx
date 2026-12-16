@@ -92,6 +92,11 @@ export function VerificationHistory({
                   <span>{formatDateTime(verification.created_at)}</span>
                   <span className="text-micro">итерация {verifications.length - index}</span>
                 </span>
+                {verification.created_by ? (
+                  <span className="text-xs text-subtle">
+                    {verification.created_by.display_name ?? verification.created_by.id.slice(0, 8)}
+                  </span>
+                ) : null}
               </button>
             </li>
           )

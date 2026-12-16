@@ -1,11 +1,19 @@
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.database.models import Artifact, ModelVersion, Project, Verification, VerificationEvent
+from app.config import get_settings
+from app.database.models import (
+    Artifact,
+    ModelVersion,
+    Project,
+    RunDelivery,
+    Verification,
+    VerificationEvent,
+)
 from app.domain.verification import (
     Counterexample,
     RelatedRequirement,
@@ -18,6 +26,9 @@ from app.domain.verification import (
 from app.domain.verification import (
     Verification as DomainVerification,
 )
+from app.errors import ApiError
+from app.services.access import accessible_projects
+from app.services.diagnostics import context as diagnostic_context
 
 
 async def create_model_version(
@@ -118,7 +129,7 @@ async def latest_model_version(
     statement = (
         select(ModelVersion)
         .join(Project, Project.id == ModelVersion.project_id)
-        .where(ModelVersion.project_id == project_id, Project.owner_id == owner_id)
+        .where(ModelVersion.project_id == project_id, accessible_projects(owner_id))
         .order_by(ModelVersion.version.desc())
         .limit(1)
     )
@@ -132,7 +143,7 @@ async def list_models_for_owner(
     statement = (
         select(ModelVersion)
         .join(Project, Project.id == ModelVersion.project_id)
-        .where(ModelVersion.project_id == project_id, Project.owner_id == owner_id)
+        .where(ModelVersion.project_id == project_id, accessible_projects(owner_id))
         .order_by(ModelVersion.version.desc())
     )
     return list(await session.scalars(statement))
@@ -146,8 +157,11 @@ async def create_pending_verification(
     engine: str,
     requirement_id: uuid.UUID | None = None,
     reasoning: bool | None = None,
+    reasoning_info: dict[str, Any] | None = None,
     input_key: str | None = None,
     run_config: dict[str, Any] | None = None,
+    created_by: uuid.UUID | None = None,
+    parent_verification_id: uuid.UUID | None = None,
 ) -> Verification:
     """Завести прогон в статусе ``PENDING``; ``business_summary`` пока пуст.
 
@@ -158,6 +172,24 @@ async def create_pending_verification(
     сам: иначе воркер читал бы «текущую» версию проекта, и вход поставленной
     задачи менялся бы от того, что пользователь сохранит, пока задача ждёт.
     """
+    await session.scalar(select(Project).where(Project.id == project_id).with_for_update())
+    active = await session.scalar(
+        select(func.count())
+        .select_from(Verification)
+        .where(
+            Verification.project_id == project_id,
+            Verification.execution_status.in_(("QUEUED", "RUNNING", "CANCELLING")),
+        )
+    )
+    limit = get_settings().project_max_active_runs
+    if (active or 0) >= limit:
+        raise ApiError(
+            429,
+            "ANALYSIS_LIMIT_REACHED",
+            "Достигнут лимит активных прогонов проекта",
+            {"limit": limit, "active": active},
+            headers={"Retry-After": "5"},
+        )
     record = Verification(
         id=uuid.uuid4(),
         project_id=project_id,
@@ -166,13 +198,33 @@ async def create_pending_verification(
         status="PENDING",
         engine=engine,
         reasoning=reasoning,
+        reasoning_info=reasoning_info,
+        created_by=created_by,
+        parent_verification_id=parent_verification_id,
         input_key=input_key,
         run_config=run_config,
         execution_status="QUEUED",
+        request_id=uuid.UUID(diagnostic_context.get()["request_id"])
+        if diagnostic_context.get().get("request_id")
+        else None,
+        deadline_at=datetime.now(UTC)
+        + timedelta(
+            seconds=(run_config or {}).get(
+                "analysis_budget_seconds", get_settings().analysis_deadline_seconds
+            )
+        ),
         business_summary="",
         created_at=datetime.now().astimezone(),
     )
     session.add(record)
+    await session.flush()
+    session.add(
+        RunDelivery(
+            verification_id=record.id,
+            task_name="run_analysis" if model_version_id is None else "check_behavior",
+            payload={"reasoning": reasoning} if model_version_id is None else {},
+        )
+    )
     await session.flush()
     return record
 
@@ -184,7 +236,7 @@ async def list_verifications(
     statement = (
         select(Verification)
         .join(Project, Project.id == Verification.project_id)
-        .where(Verification.project_id == project_id, Project.owner_id == owner_id)
+        .where(Verification.project_id == project_id, accessible_projects(owner_id))
         .order_by(Verification.created_at.desc())
     )
     return list(await session.scalars(statement))
@@ -197,7 +249,7 @@ async def get_verification_for_owner(
     statement = (
         select(Verification)
         .join(Project, Project.id == Verification.project_id)
-        .where(Verification.id == verification_id, Project.owner_id == owner_id)
+        .where(Verification.id == verification_id, accessible_projects(owner_id))
     )
     return await session.scalar(statement)
 
@@ -264,6 +316,14 @@ async def save_result(
     if record.execution_status in {"CANCELLING", "CANCELLED", "COMPLETED", "FAILED"}:
         return None
 
+    if record.deadline_at is not None and record.deadline_at <= datetime.now(UTC):
+        status = "TIMEOUT"
+        property_id = None
+        counterexample = None
+        related_requirements = None
+        hypothesis = question = root_cause = None
+        business_summary = "Исчерпан общий бюджет времени анализа"
+        record.reason_code = "ANALYSIS_BUDGET_EXCEEDED"
     record.status = status
     record.engine = engine
     record.property_id = property_id
@@ -344,6 +404,7 @@ def verification_to_domain(record: Verification) -> DomainVerification:
         ),
         duration_ms=record.duration_ms,
         error_detail=record.error_detail,
+        reason_code=record.reason_code,
     )
     explanation = VerificationExplanation(
         business_summary=record.business_summary,

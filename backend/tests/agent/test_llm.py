@@ -19,7 +19,15 @@ from app.agent.llm import (
     LLMResponseError,
     LLMSettings,
     OpenAILLMClient,
+    ReasoningUnsupportedError,
     client_from_env,
+    llm_config_id,
+)
+from app.agent.reasoning import (
+    ReasoningCapabilityState,
+    ReasoningConfirmation,
+    collect_reasoning_confirmations,
+    resolve_reasoning_plan,
 )
 from tests.agent.support import settings
 
@@ -322,3 +330,259 @@ async def test_transport_retries_are_limited() -> None:
         await client.parse(Answer, system="s", user="u", prompt_version="v1", attempts=1)
 
     assert len(calls) == 2
+
+
+async def test_reasoning_plan_supports_deepseek_thinking_and_none_adapter() -> None:
+    """Адаптер ``deepseek_thinking`` шлёт ``thinking``, а ``none`` не добавляет параметров."""
+    bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return _completion('{"value": 11}')
+
+    plan_deepseek = resolve_reasoning_plan(
+        requested=True,
+        capability_state=ReasoningCapabilityState.SUPPORTED,
+        adapter_name="deepseek_thinking",
+    )
+    plan_none = resolve_reasoning_plan(
+        requested=True,
+        capability_state=ReasoningCapabilityState.SUPPORTED,
+        adapter_name="none",
+    )
+    client = _client(handler, reasoning_adapter="deepseek_thinking")
+
+    await client.parse(
+        Answer,
+        system="s",
+        user="u",
+        prompt_version="v1",
+        attempts=1,
+        reasoning_plan=plan_deepseek,
+    )
+    await client.parse(
+        Answer,
+        system="s",
+        user="u",
+        prompt_version="v1",
+        attempts=1,
+        reasoning_plan=plan_none,
+    )
+
+    assert bodies[0]["thinking"] == {"type": "enabled"}
+    assert "reasoning_effort" not in bodies[0]
+    assert "thinking" not in bodies[1]
+    assert "reasoning_effort" not in bodies[1]
+
+
+async def test_reasoning_rejection_raises_without_retry_or_fallback() -> None:
+    """Отказ 400 на параметр рассуждений не повторяется и не откатывается молча."""
+    calls: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(json.loads(request.content))
+        return httpx.Response(
+            400, json={"error": {"message": "unknown parameter reasoning_effort"}}
+        )
+
+    client = _client(handler, transport_retries=3, transport_backoff_seconds=0)
+
+    with pytest.raises(ReasoningUnsupportedError, match="отклонил параметр рассуждений"):
+        await client.parse(
+            Answer,
+            system="s",
+            user="u",
+            prompt_version="v1",
+            attempts=1,
+            reasoning=True,
+        )
+
+    assert len(calls) == 1
+    assert calls[0]["reasoning_effort"] == "high"
+
+
+async def test_confirm_reasoning_and_no_cot_in_logs(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Подтверждение рассуждений фиксируется без записи сырого текста CoT в логи."""
+    secret_cot = "SECRET_STEP_BY_STEP_COT_SHOULD_NOT_BE_LOGGED"
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-cot",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "test-model",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": '{"value": 7}',
+                            "reasoning_content": secret_cot,
+                        },
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 5,
+                    "completion_tokens": 15,
+                    "total_tokens": 20,
+                    "completion_tokens_details": {"reasoning_tokens": 9},
+                },
+            },
+        )
+
+    client = _client(handler)
+    with (
+        caplog.at_level(logging.INFO, logger="app.agent.llm"),
+        collect_reasoning_confirmations() as confirmations,
+    ):
+        answer = await client.parse(
+            Answer,
+            system="s",
+            user="u",
+            prompt_version="v1",
+            attempts=1,
+            reasoning=True,
+        )
+
+    assert answer.value == 7
+    assert client.last_reasoning_confirmation is ReasoningConfirmation.CONFIRMED
+    assert confirmations == [ReasoningConfirmation.CONFIRMED]
+    assert secret_cot not in caplog.text
+    assert "reasoning_confirmation=CONFIRMED" in caplog.text
+
+
+def test_llm_config_id_ignores_api_key_and_changes_on_version() -> None:
+    """Ротация ключа API сохраняет ``llm_config_id``, а смена версии/адаптера — меняет."""
+    base = llm_config_id(settings(api_key="secret-a"))
+    rotated = llm_config_id(settings(api_key="secret-b"))
+    re_versioned = llm_config_id(settings(api_key="secret-a", configuration_version="2"))
+    changed_adapter = llm_config_id(
+        settings(api_key="secret-a", reasoning_adapter="deepseek_thinking")
+    )
+
+    assert base == rotated
+    assert base != re_versioned
+    assert base != changed_adapter
+
+
+async def test_explicit_output_token_limit_is_sent() -> None:
+    captured = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content))
+        return _completion('{"value": 42}')
+
+    client = _client(handler, max_output_tokens=123, token_limit_parameter="max_tokens")
+    try:
+        answer = await client.parse(
+            Answer, system="Test", user="Test", prompt_version="test", attempts=1
+        )
+        assert answer.value == 42
+        assert captured[0]["max_tokens"] == 123
+    finally:
+        await client.aclose()
+
+
+async def test_each_provider_retry_has_safe_correlated_call_id(caplog) -> None:
+    import uuid
+
+    from app.services.diagnostics import context as diagnostic_context
+
+    sent = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return _completion("invalid-json" if len(sent) == 1 else '{"value": 42}')
+
+    client = _client(handler)
+    run_id = str(uuid.uuid4())
+    marker = diagnostic_context.set({"verification_id": run_id, "request_id": str(uuid.uuid4())})
+    try:
+        with caplog.at_level(logging.INFO, logger="app.diagnostics"):
+            answer = await client.parse(
+                Answer,
+                system="private-system-marker",
+                user="private-text-marker",
+                prompt_version="fixture-version",
+                attempts=2,
+            )
+        assert answer.value == 42
+        records = [
+            json.loads(record.message)
+            for record in caplog.records
+            if record.name == "app.diagnostics"
+        ]
+        started = [record for record in records if record["event"] == "llm.started"]
+        assert len(started) == len(sent) == 2
+        assert len({record["call_id"] for record in started}) == 2
+        assert all(record["verification_id"] == run_id for record in records)
+        assert all(record["prompt_version"] == "fixture-version" for record in records)
+        assert any(
+            record["event"] == "llm.invalid_response" and record["call_id"] == started[0]["call_id"]
+            for record in records
+        )
+        serialized = json.dumps(records)
+        assert "private-system-marker" not in serialized and "private-text-marker" not in serialized
+        assert "call_id" not in diagnostic_context.get()
+    finally:
+        diagnostic_context.reset(marker)
+        await client.aclose()
+
+
+async def test_actual_attempt_metrics_preserve_unknown_usage() -> None:
+    from app.agent.telemetry import CallTrace, active_trace
+    from app.services.diagnostics import context as diagnostic_context
+
+    requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return _completion("invalid-json" if len(requests) == 1 else '{"value": 42}')
+
+    trace = CallTrace(
+        "sha256:fixture",
+        {
+            "requested": True,
+            "effective_mode": "ON",
+            "capability_state": "SUPPORTED",
+            "confirmation": "UNKNOWN",
+            "provider_parameters": {},
+        },
+    )
+    marker = active_trace.set(trace)
+    diagnostic_marker = diagnostic_context.set({"stage": "build", "build_index": "2"})
+    client = _client(handler)
+    try:
+        await client.parse(
+            Answer,
+            system="private-prompt",
+            user="private-requirement",
+            prompt_version="fixture",
+            attempts=2,
+            reasoning=True,
+        )
+        rows = trace.public_rows()
+        assert len(rows) == len(requests) == 2
+        assert [row["attempt"] for row in rows] == [1, 2]
+        assert [row["outcome"] for row in rows] == ["FAILED", "SUCCEEDED"]
+        assert rows[0]["retry_reason"] == "RESPONSE_INVALID"
+        assert len({row["call_id"] for row in rows}) == 2
+        assert all(row["build_index"] == 2 and row["stage"] == "build" for row in rows)
+        assert all(row["input_tokens"] is None and row["reasoning_tokens"] is None for row in rows)
+        assert all(row["reasoning_info"]["confirmation"] == "UNKNOWN" for row in rows)
+        assert all(
+            row["reasoning_info"]["provider_parameters"] == {"reasoning_effort": "high"}
+            for row in rows
+        )
+        data = json.dumps(rows)
+        assert "private-prompt" not in data and "private-requirement" not in data
+        assert "_started" not in data
+    finally:
+        active_trace.reset(marker)
+        diagnostic_context.reset(diagnostic_marker)
+        await client.aclose()

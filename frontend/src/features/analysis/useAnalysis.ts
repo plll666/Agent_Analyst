@@ -1,8 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useRef } from 'react'
 
 import { useToast } from '../../lib/toastContext'
 import { toUserMessage } from '../../lib/errors'
 import { queryKeys } from '../../lib/queryKeys'
+import { RequestIdentity } from '../../lib/requestIdentity'
 import type { Verification } from '../../types/api'
 import {
   answerAnalysis,
@@ -22,6 +24,7 @@ const hasPendingVerification = (verifications: Verification[]): boolean =>
 export interface AnswerPayload {
   verificationId: string
   answer: string
+  baseRequirementId: string | null
 }
 
 export function useModelVersions(projectId: string) {
@@ -49,19 +52,21 @@ export function useLlmCapabilities() {
   return useQuery({
     queryKey: queryKeys.llmCapabilities,
     queryFn: fetchLlmCapabilities,
-    // Возможности модели меняются только вместе с настройками сервера.
-    staleTime: 10 * 60 * 1000,
+    staleTime: (query) => (query.state.data?.reasoning.available === null ? 0 : 10 * 60 * 1000),
     retry: false,
   })
 }
 
 export function useStartAnalysis(projectId: string) {
+  const requests = useRef(new RequestIdentity())
   const queryClient = useQueryClient()
   const { push } = useToast()
 
   return useMutation({
-    mutationFn: (payload: StartAnalysisPayload) => startAnalysis(projectId, payload),
-    onSuccess: ({ verification, mode }) => {
+    mutationFn: (payload: StartAnalysisPayload) =>
+      startAnalysis(projectId, payload, requests.current.key(payload)),
+    onSuccess: ({ verification, mode }, payload) => {
+      requests.current.complete(payload)
       void queryClient.invalidateQueries({ queryKey: queryKeys.verifications(projectId) })
       push({
         tone: mode === 'REUSED' ? 'success' : 'info',
@@ -109,13 +114,21 @@ export function useCancelAnalysis(projectId: string) {
 }
 
 export function useAnswerAnalysis(projectId: string) {
+  const requests = useRef(new RequestIdentity())
   const queryClient = useQueryClient()
   const { push } = useToast()
 
   return useMutation({
-    mutationFn: ({ verificationId, answer }: AnswerPayload) =>
-      answerAnalysis(projectId, verificationId, answer),
-    onSuccess: () => {
+    mutationFn: (payload: AnswerPayload) =>
+      answerAnalysis(
+        projectId,
+        payload.verificationId,
+        payload.answer,
+        payload.baseRequirementId,
+        requests.current.key(payload),
+      ),
+    onSuccess: (_, payload) => {
+      requests.current.complete(payload)
       void queryClient.invalidateQueries({ queryKey: queryKeys.verifications(projectId) })
       void queryClient.invalidateQueries({ queryKey: queryKeys.models(projectId) })
       // Ответ становится новой версией требования: список версий тоже устарел.
