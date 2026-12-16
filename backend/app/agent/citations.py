@@ -80,6 +80,15 @@ def quote_issue(requirement_text: str, quote: str) -> str | None:
     ):
         return f"цитата должна содержать минимум {MIN_QUOTE_WORDS} слова"
     if not _contains_at_word_boundaries(normalize(requirement_text), fragment):
+        left = r"(?<!\w)" if _is_word_char(fragment[0]) else ""
+        right = r"(?!\w)" if _is_word_char(fragment[-1]) else ""
+        body = r"\s+".join(re.escape(word) for word in fragment.split())
+        matches = list(re.finditer(f"{left}{body}{right}", requirement_text, re.IGNORECASE))
+        if len(matches) == 1:
+            return (
+                "цитата не встречается в тексте требования; "
+                f"в исходном тексте: {matches[0].group()!r}. Сохрани исходный регистр букв"
+            )
         return "цитата не встречается в тексте требования"
     return None
 
