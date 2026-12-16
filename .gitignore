@@ -27,3 +27,8 @@ backend/data/
 
 .test-artifacts/
 .defense-data/
+
+/DEFENSE_RUNBOOK.md
+/presentation/speaker-notes.md
+/presentation/qa-defense.md
+/presentation/demo/README.md
