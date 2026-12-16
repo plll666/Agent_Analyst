@@ -26,11 +26,14 @@ from app.domain.verification import VerificationResult, VerificationStatus
 from app.worker.model_checker import EngineSettings, ModelChecker
 from tests.worker.support import JAR, requires_java
 
-CASE_TEXT = (
-    "Заявка после согласования может быть исполнена. "
-    "Пользователь может отменить заявку до исполнения."
+EXAMPLES = Path(__file__).resolve().parents[3] / "examples" / "defense"
+CASE_TEXT = (EXAMPLES / "01-conflict.txt").read_text().strip()
+ANSWER_TEXT = (
+    "Пункт 4 заменяется новым правилом: бухгалтерия может исполнить только согласованную "
+    "заявку с включённым признаком согласования, выключенным признаком отмены и выключенным "
+    "признаком исполнения. Исполнение включает признак исполнения и переводит заявку "
+    "в статус «Исполнена». Остальные пункты сохраняются."
 )
-ANSWER_TEXT = "Отменённая заявка исполняться не должна."
 
 SETTINGS = LLMSettings.from_env()
 

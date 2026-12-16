@@ -39,6 +39,7 @@ export interface StartAnalysisResponse {
 export const startAnalysis = (
   projectId: string,
   { requirementId, reasoning, forceRecompute = false }: StartAnalysisPayload,
+  idempotencyKey: string = crypto.randomUUID(),
 ): Promise<StartAnalysisResponse> => {
   const body: Record<string, unknown> = {}
 
@@ -68,7 +69,7 @@ export const startAnalysis = (
       }
       return { verification, mode }
     },
-    { method: HTTP_METHODS.post, body },
+    { method: HTTP_METHODS.post, body, idempotencyKey },
   )
 }
 
@@ -132,8 +133,11 @@ export const answerAnalysis = (
   projectId: string,
   verificationId: string,
   answer: string,
+  baseRequirementId: string | null,
+  idempotencyKey: string = crypto.randomUUID(),
 ): Promise<Verification> =>
   apiRequest(`${analysesPath(projectId)}/${verificationId}/answer`, decodeVerification, {
     method: HTTP_METHODS.post,
-    body: { answer },
+    body: { answer, base_requirement_id: baseRequirementId },
+    idempotencyKey,
   })

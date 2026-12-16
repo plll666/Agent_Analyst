@@ -41,7 +41,7 @@ TERMINAL_STAGE_STATES: frozenset[StageState] = frozenset(
     {StageState.SUCCEEDED, StageState.FAILED, StageState.CANCELLED, StageState.SKIPPED}
 )
 
-AGENT_STAGE_NAMES = frozenset({"build", "gate", "check", "explain"})
+AGENT_STAGE_NAMES = frozenset({"build", "gate", "audit", "check", "explain"})
 CORE_STAGE_NAMES = frozenset({"validate", "compile_tla", "sany_check", "tlc_run", "parse_result"})
 
 
