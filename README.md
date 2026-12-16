@@ -1,9 +1,52 @@
 # Agent Analyst
 
-Веб-приложение для проверки постановки на разработку по логической модели.
-Пользователь описывает поведение модуля текстом, агент на LLM строит формальную
-модель состояний и переходов, детерминированный движок перебирает состояния и
-возвращает контрпример, агент объясняет его на языке исходных требований.
+[![Checks](https://github.com/plll666/Agent_Analyst/actions/workflows/checks.yml/badge.svg)](https://github.com/plll666/Agent_Analyst/actions/workflows/checks.yml)
+
+Веб-приложение для проверки логики постановки на разработку **до начала
+реализации**. Пользователь загружает текстовые требования, агент на LLM строит
+формальную модель состояний и переходов, детерминированный движок TLC
+перебирает состояния и ищет нарушение заданного свойства, а агент объясняет
+результат на языке исходной постановки.
+
+Одна проверенная модель ≠ доказательство корректности всей системы — см.
+[Ограничения](#ограничения).
+
+## Как это работает
+
+```mermaid
+flowchart LR
+    A["Постановка<br/>(PDF с текстовым слоем)"] --> B["Импорт:<br/>сохранённая версия<br/>требования"]
+    B --> C["DAG агента:<br/>build → gate → audit<br/>→ check → explain"]
+    C --> D["TLC<br/>(TLA+ Tools 1.7.4)"]
+    D --> E["Отчёт:<br/>статус свойства,<br/>карта процесса,<br/>спецификация TLA+,<br/>объяснение"]
+    E --> F["Артефакты<br/>в S3/MinIO"]
+```
+
+- **Агент** (`build → gate → audit → check → explain`) собирает модель,
+  проверяет её готовность, сверяет правила с дословными цитатами из текста,
+  запускает TLC и формулирует объяснение. До двух пересборок при замечаниях
+  аудитора; бюджеты вызовов и версии промптов зафиксированы.
+- **TLC** детерминированно проверяет свойства на конечной модели и возвращает
+  один из статусов: `PROPERTY_HOLDS`, `PROPERTY_VIOLATED`, `MODEL_INVALID`,
+  `TIMEOUT`, `STATE_LIMIT_REACHED`, `ENGINE_ERROR`. `TIMEOUT` и лимит состояний
+  никогда не трактуются как успех.
+- **Отчёт** привязан к исходному файлу (SHA-256): статусы свойств, карта
+  процесса с ветвями, спецификация TLA+ с конфигурацией, объяснение с цитатами.
+
+## Возможности
+
+- Импорт PDF с текстовым слоем, версии требований и защита от конфликтов
+  одновременного редактирования (409 + текущая версия).
+- Команды участников с ролями `OWNER` / `EDITOR` / `VIEWER`.
+- Запуски анализа с идемпотентностью (`Idempotency-Key`), историей прогонов
+  и результатами по каждому свойству.
+- Фоновая очередь Redis/arq: lease и heartbeat воркера, автоматическое
+  освобождение слотов при отмене или сбое.
+- Хранение исходных файлов и артефактов в приватном S3-совместимом
+  хранилище (локально — MinIO), чтение по ссылкам с проверкой SHA-256.
+- Операторская диагностика (`GET /api/internal/diagnostics`), сквозной
+  `X-Request-ID` в логах и ошибках, резервное копирование с пробным
+  восстановлением.
 
 ## Стек
 
@@ -11,180 +54,139 @@
 |---|---|
 | Frontend | React 18, TypeScript, Vite, Tailwind CSS 4, TanStack Query |
 | Backend | Python 3.12, FastAPI, Pydantic 2, SQLAlchemy 2 (async), Alembic |
+| Агент | LangGraph (DAG стадий), OpenAI-совместимый API LLM |
 | Фоновые задачи | arq + Redis 7 |
 | БД | PostgreSQL 16 |
 | Model Checker | TLC из TLA+ Tools 1.7.4, Java 21 (в образе воркера) |
-| Артефакты | приватное S3-совместимое хранилище; локальный MinIO в стандартном Compose |
-| Управление зависимостями | uv |
+| Артефакты | приватное S3-совместимое хранилище; локальный MinIO в Compose |
+| Управление зависимостями | uv (backend), npm (frontend) |
 
-## Два запуска фронта
+## Быстрый старт
 
-Фронт работает в двух режимах. Выбор — не настройка, а команда запуска.
-
-| | Команда | Адрес | Откуда данные |
-|---|---|---|---|
-| Моки | `npm run dev:mock` | <http://localhost:5173> | MSW в памяти, контрактные ответы |
-| Реальный API | `docker compose up -d --build --wait` | <http://localhost:8080> | бэкенд, nginx проксирует `/api` |
-
-### Моки
-
-```bash
-cd frontend && npm run dev:mock   # демо-доступы: analyst@example.com / demo12345
-```
-
-MSW перехватывает запросы в браузере, бэкенд не нужен. Ответы берутся из
-[контракта спринта 4](docs/SPRINT_4_CONTRACT.md), поэтому фронт можно дописывать, пока API пишут.
-
-Проверить реакцию на `401` можно вручную: удалите cookie `session` в devtools —
-следующий запрос вернёт `401`, фронт покажет тост и вернёт на `/login` с сохранением
-адреса.
-
-### Реальный API
-
-```bash
-docker compose up -d --build --wait   # ждёт healthcheck API и фронта
-```
-
-Поднимает postgres, redis, MinIO, backend, worker и продакшен-фронт в nginx. Фронт
-собран без моков и ходит в бэкенд по `/api` — тот же origin, CORS не нужен.
-
-Демо-пользователей в базе нет: заведите аккаунт формой регистрации на `/login`
-или засейте пользователя на стороне backend. Требуется `cp .env.example .env`
-перед первым запуском.
-
-```bash
-docker compose ps                    # статус и healthcheck каждого сервиса
-docker compose logs -f backend
-```
-
-## Бэкенд локально
-
-Когда нужен перезапуск без пересборки контейнеров — `--reload` в uv и arq, фронт
-при этом поднимается через `npm run dev` и проксирует `/api` на `:8000`.
+Перед первым запуском:
 
 ```bash
 cp .env.example .env
-docker compose up -d postgres redis
-
-cd backend && uv sync
-cd backend && uv run alembic upgrade head
-
-cd backend  && uv run uvicorn app.main:app --reload --port 8000
-cd backend  && uv run arq app.worker.main.WorkerSettings
-cd frontend && npm run dev
+# для запусков агента задайте LLM_API_KEY; перед публичным развёртыванием
+# замените SECRET_KEY и значения по умолчанию
 ```
 
-Проверить, что всё живо: <http://localhost:5173> и <http://localhost:8000/health>.
-
-Адрес Redis воркер берёт из `REDIS_URL` (в `docker compose` она задана; локально
-по умолчанию — `redis://localhost:6379/0`), базу — из `DATABASE_URL` в `.env`.
-
-## Оформление
-
-Тема по умолчанию системная (`prefers-color-scheme`). Переключается в шапке или
-сегментом на странице «Профиль» (`/profile`), выбор сохраняется в `localStorage`.
-Там же — сводка по проектам, версиям требований и прогонам.
-
-Объектное хранилище MinIO и создание закрытого бакета входят в обычный запуск Compose.
-
-## Структура
-
-```
-backend/     FastAPI, миграции Alembic, Dockerfile с таргетами api и worker
-frontend/    React SPA, Dockerfile с таргетами dev, build и prod
-```
-
-## Команды
-
-Обёртки над командами нет, всё вызывается напрямую.
+### Полный стенд (Docker Compose)
 
 ```bash
-cd backend  && uv sync
-cd backend  && uv run alembic upgrade head
-cd backend  && uv run alembic revision -m "добавить колонку"
-cd backend  && uv run pytest
+docker compose up -d --build --wait   # postgres, redis, minio, backend, worker, frontend
+```
 
-cd backend  && uv run ruff check .
-cd backend  && uv run ruff format --check .
-cd backend  && uv run mypy app alembic tests
-cd backend  && uv run ruff format . && uv run ruff check --fix .
+Приложение: <http://localhost:8080> (nginx проксирует `/api`, CORS не нужен).
+Демо-пользователей в базе нет — зарегистрируйтесь формой на `/login`.
 
-cd frontend && npm run dev        # запросы идут в настоящий backend
-cd frontend && npm run dev:mock   # мок-API в памяти, backend не нужен
-cd frontend && npm run lint
-cd frontend && npm run typecheck
-cd frontend && npx prettier --check .
-cd frontend && npx prettier --write .
-cd frontend && npm run build
-
-docker compose exec postgres psql -U agent_analyst -d agent_analyst
+```bash
+docker compose ps                 # статус и healthcheck сервисов
 docker compose logs -f backend
 ```
 
-
-## Backend спринта 4
-
-Контракт: [SPRINT_4_CONTRACT.md](docs/SPRINT_4_CONTRACT.md), версия sprint4-contract-4.
-При сохранении версии передавайте `base_requirement_id` (null только для первой).
-Конфликт возвращает 409 с текущей версией. Запуски и уточнения поддерживают
-`Idempotency-Key: UUID`; повторяйте тот же ключ после транспортного сбоя.
-
-Новые файлы сохраняются в S3, чтение прежних локальных ссылок поддерживается.
-MinIO собирается из зафиксированного исходного релиза, поскольку прежние публичные
-образы недоступны. Первая сборка требует загрузки Go-зависимостей.
-Для локального запуска API вне Compose задайте `S3_ENDPOINT_URL=http://localhost:9000`.
-`STORAGE_BACKEND=local` предназначен для изолированных тестов.
-
-Перенос старых файлов, из каталога backend:
+### Фронт с моками (бэкенд не нужен)
 
 ```bash
-uv run python -m app.services.migrate_storage          # dry-run
-uv run python -m app.services.migrate_storage --apply  # перенос с проверкой SHA-256
+cd frontend && npm run dev:mock   # http://localhost:5173
 ```
 
-Оригиналы не удаляются. Повтор проверяет уже перенесённые объекты.
-Lease воркера — 45 секунд, heartbeat — 10 секунд; lease должен превышать два
-интервала heartbeat. Истечение lease завершает задачу ошибкой WORKER_LOST,
-автоматический повтор платного анализа не выполняется.
+MSW перехватывает запросы в браузере и отдаёт контрактные ответы — фронт можно
+разрабатывать, пока API пишется. Демо-доступ: `analyst@example.com` / `demo12345`.
 
-Тесты БД требуют отдельного `TEST_DATABASE_URL`; рабочий DATABASE_URL не используется
-как запасной. Live LLM не включается обычным запуском тестов. CI проверяет backend
-(Ruff, mypy, pytest, миграции) и frontend (TypeScript, ESLint, тесты, сборка).
+### Локальная разработка (без пересборки контейнеров)
 
-Сквозной backend-тест `tests/integration/test_sprint4_queue_tlc.py` требует также
-`TEST_REDIS_URL` отдельного тестового Redis и `TLA_TOOLS_JAR` настоящего TLC.
-Он проверяет HTTP → Redis/arq → TLC → PostgreSQL, идемпотентность, события,
-результаты свойств и хеши скачанных артефактов. Вариант с объяснением использует
-детерминированный адаптер и проверяет сохранённые настройки; live LLM не вызывает.
+```bash
+cp .env.example .env
+docker compose up -d postgres redis minio
 
-Точный объём реализации и оставшиеся зависимости:
-[SPRINT_4_BACKEND_STATUS.md](docs/SPRINT_4_BACKEND_STATUS.md).
+cd backend && uv sync
+cd backend && uv run alembic upgrade head
+cd backend && uv run uvicorn app.main:app --reload --port 8000   # API: http://localhost:8000/health
+cd backend && uv run arq app.worker.main.WorkerSettings           # воркер очереди
+cd frontend && npm run dev                                        # http://localhost:5173, /api → :8000
+```
 
+## Проверки
 
-Активные прогоны проекта ограничены `PROJECT_MAX_ACTIVE_RUNS` (по умолчанию 3).
-`LLM_MAX_CONCURRENCY` (4) задаёт общий для deployment лимит вызовов анализа через
-PostgreSQL leases, `ANALYSIS_DEADLINE_SECONDS` (900) включает ожидание очереди и
-все стадии. После отмены/аварии слоты освобождаются или истекают по lease.
-`LLM_MAX_OUTPUT_TOKENS` применяется только вместе с явно настроенным
-`LLM_TOKEN_LIMIT_PARAMETER=max_tokens` либо `max_completion_tokens`, который
-должен поддерживать провайдер. Денежный hard cap не заявляется.
+Локально:
 
-Резервное копирование, пробное восстановление и поиск сирот:
-[BACKUP_RESTORE.md](docs/BACKUP_RESTORE.md).
+```bash
+cd backend  && uv run pytest                # юнит, интеграционные и worker-тесты
+cd backend  && uv run ruff check . && uv run ruff format --check .
+cd backend  && uv run mypy app alembic tests
 
+cd frontend && npm run typecheck && npm run lint
+cd frontend && npm test                     # vitest
+cd frontend && npm run build                # tsc + production-сборка
+cd frontend && npm run test:e2e             # Playwright, нужны сервисы и Chromium
+```
 
-Операторская диагностика: `GET /api/internal/diagnostics` с заголовком
-`X-Diagnostics-Token`, соответствующим `DIAGNOSTICS_TOKEN`. При пустой настройке
-маршрут отключён. Ответ содержит доступность БД/Redis/хранилища, очередь, возраст
-ожидания, длительности этапов, причины отказов и heartbeat воркеров. `/health`
-сохраняет значение проверки живости. `X-Request-ID` возвращается для каждого HTTP
-запроса и включается в ошибки; инициирующий ID сохраняется в прогоне. Логи связывают
-его с verification/job/attempt/call и операциями хранения без текстов требований,
-промптов и заголовков авторизации. Неизвестные токены usage не заменяются нулями.
+CI ([`.github/workflows/checks.yml`](.github/workflows/checks.yml)) — три job'а:
 
+1. **backend** — Ruff, mypy, миграции, pytest на изолированной PostgreSQL/Redis
+   с настоящим TLC (`tla2tools.jar`);
+2. **frontend** — TypeScript, ESLint, vitest, production-сборка;
+3. **browser-acceptance** — браузерные E2E через `scripts/acceptance.py`:
+   PostgreSQL, Redis, собранный MinIO, TLC и тестовый HTTP-провайдер LLM.
 
-Подробные отчёты: `/api/projects/{p}/verifications/{v}/property-results` сохраняет
-результаты каждой сборки и ссылки на артефакты. `/llm-metrics` на том же прогоне
-возвращает реальные попытки провайдера, включая повторы, их длительность и usage.
-Неизвестный usage остаётся null; reasoning_tokens не прибавляются повторно к
-output_tokens. У старых прогонов без наблюдений возвращается пустой список.
+Состояние на 15–16 декабря 2026: **612** backend-тестов, **138** frontend-тестов,
+**5** браузерных E2E проходят; отдельно — 452 теста агента и ядра после правок
+инструкций и проверки цитат.
+
+## Надёжность и лимиты
+
+- `PROJECT_MAX_ACTIVE_RUNS=3` — активных запусков на проект;
+- `LLM_MAX_CONCURRENCY=4` — общий лимит вызовов LLM через PostgreSQL leases;
+- `ANALYSIS_DEADLINE_SECONDS=900` — общий дедлайн запуска (очередь + стадии);
+- `STATE_LIMIT`, `CHECK_TIMEOUT_SECONDS` — пределы перебора TLC; превышение
+  возвращается как `STATE_LIMIT_REACHED` / `TIMEOUT`, а не как успех;
+- lease воркера 45 с при heartbeat 10 с; истечение lease завершает задачу
+  ошибкой `WORKER_LOST` без автоматического повтора платного анализа;
+- повтор при транспортном сбое — тот же `Idempotency-Key`.
+
+## Ограничения
+
+Честно о границах проверки — это заявленные ограничения, а не скрытые дефекты:
+
+- **`PROPERTY_HOLDS` — результат для проверенной конечной модели TLC**, а не
+  доказательство корректности реальной системы.
+- **Семантический аудит LLM** сверяет правила с дословными цитатами из текста,
+  но не является формальным доказательством полноты интерпретации.
+- Поддерживается **PDF с текстовым слоем**; OCR сканов не реализован.
+- **Автоматическое принятие предложенных правок** не реализовано
+  (возможность в интерфейсе отключена).
+- Живые прогоны зависят от внешнего провайдера LLM и могут упираться в его
+  таймауты; сквозные E2E используют детерминированный тестовый провайдер.
+
+## Материалы защиты проекта
+
+- [`presentation/agent-analyst-defense.bento.html`](presentation/agent-analyst-defense.bento.html) —
+  презентация защиты, открывается в браузере без установки.
+- [`presentation/demo/`](presentation/demo/) — артефакты реального прогона:
+  спецификация `Model.tla` с `Model.cfg`, вывод TLC, данные прогона
+  `dag-run.json`, снимок модели.
+- [`presentation/assets/`](presentation/assets/) — скриншоты интерфейса для
+  демо-слайдов.
+- [`docs/customer_tests/`](docs/customer_tests/) — исходные PDF примеры
+  постановок для проверки.
+
+## Структура репозитория
+
+```
+backend/               FastAPI: API, агент, воркер, миграции (Dockerfile: api, worker)
+frontend/              React SPA (Vite, Tailwind), Playwright E2E
+scripts/               служебные скрипты: стенд приёмки, сидирование, демо-PDF
+presentation/          материалы защиты: презентация, скриншоты, артефакты прогона
+examples/              примеры текстов требований для демонстрации
+output/pdf/            PDF, сгенерированные из examples/
+infrastructure/        сборка образа MinIO
+docs/customer_tests/   исходные PDF примеры
+.github/workflows/     CI
+compose.acceptance.yml отдельный стенд приёмки
+docker-compose.yml     основной стенд
+```
+
+## Лицензия
+
+Лицензия не выбрана. Все права на код и материалы принадлежат команде проекта.
