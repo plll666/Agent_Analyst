@@ -27,10 +27,10 @@ export function ProjectHeader({ project, eyebrow, tab }: ProjectHeaderProps) {
     <div className="flex flex-col gap-5">
       <PageHeader
         backTo="/projects"
-        backLabel="Все проекты"
+        backLabel="Все чаты"
         eyebrow={`${eyebrow}${project.my_role ? ` · ${project.my_role === 'OWNER' ? 'владелец' : project.my_role === 'EDITOR' ? 'редактор' : 'наблюдатель'}` : ''}`}
         title={project.name}
-        description={project.description ?? 'Описание проекта не заполнено'}
+        description={project.description ?? 'Описание чата не заполнено'}
         actions={
           project.permissions?.edit_project === false ? null : (
             <Button

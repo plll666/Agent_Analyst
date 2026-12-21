@@ -7,11 +7,6 @@ export interface RootCauseMeta {
   className: string
 }
 
-/**
- * Три класса причины из кейса. Подпись отвечает на вопрос «кто виноват», а
- * описание — «что с этим делать»: править требование, править интерпретацию или
- * дописывать отсутствующее правило.
- */
 export const ROOT_CAUSE_META: Record<RootCause, RootCauseMeta> = {
   [ROOT_CAUSES.requirementError]: {
     label: 'Ошибка в требовании',

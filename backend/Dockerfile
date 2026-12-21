@@ -6,6 +6,10 @@ ARG JAVA_IMAGE=eclipse-temurin:21-jre-jammy
 FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv
 FROM ${JAVA_IMAGE} AS jre
 
+FROM golang:1.24.8-alpine AS minio-client
+ENV CGO_ENABLED=0
+RUN go install github.com/minio/mc@RELEASE.2025-08-13T08-35-41Z
+
 FROM python:3.12-slim AS base
 
 ENV PYTHONUNBUFFERED=1 \
@@ -63,3 +67,7 @@ ENV CHECK_TIMEOUT_SECONDS=120
 ENV STATE_LIMIT=1000000
 
 CMD ["arq", "app.worker.main.WorkerSettings"]
+
+FROM base AS storage-setup
+COPY --from=minio-client /go/bin/mc /usr/local/bin/mc
+CMD ["python", "-m", "app.services.minio_setup"]

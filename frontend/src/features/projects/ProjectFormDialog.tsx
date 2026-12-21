@@ -72,11 +72,11 @@ export function ProjectFormDialog({ open, project, onClose }: ProjectFormDialogP
     <Dialog
       open={open}
       onClose={onClose}
-      title={isEditing ? 'Настройки проекта' : 'Новый проект'}
+      title={isEditing ? 'Настройки чата' : 'Новый чат'}
       description={
         isEditing
-          ? 'Название и описание будут видны участникам проекта'
-          : 'Один проект — один анализируемый модуль'
+          ? 'Название и описание будут видны участникам чата'
+          : 'Один чат — один анализируемый модуль'
       }
       footer={
         <>
@@ -84,7 +84,7 @@ export function ProjectFormDialog({ open, project, onClose }: ProjectFormDialogP
             Отмена
           </Button>
           <Button form="project-form" type="submit" loading={mutation.isPending}>
-            {isEditing ? 'Сохранить' : 'Создать проект'}
+            {isEditing ? 'Сохранить' : 'Создать чат'}
           </Button>
         </>
       }

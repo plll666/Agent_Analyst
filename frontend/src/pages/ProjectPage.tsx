@@ -19,7 +19,7 @@ export function ProjectPage() {
 
   const project = projectQuery.data ?? null
 
-  useDocumentTitle(project === null ? 'Проект' : `${project.name} · Требования`)
+  useDocumentTitle(project === null ? 'Чат' : `${project.name} · Требования`)
   const versions = requirementsQuery.data ?? []
   const queryFailure = projectQuery.error ?? requirementsQuery.error
 
@@ -40,12 +40,12 @@ export function ProjectPage() {
     return (
       <EmptyState
         icon={<Icon name="alert" className="size-5" />}
-        title="Проект недоступен"
+        title="Чат недоступен"
         description={toUserMessage(queryFailure)}
         className="flex-1"
         action={
           <Link to="/projects">
-            <Button variant="secondary">Вернуться к проектам</Button>
+            <Button variant="secondary">Вернуться к чатам</Button>
           </Link>
         }
       />
@@ -56,12 +56,12 @@ export function ProjectPage() {
     return (
       <EmptyState
         icon={<Icon name="alert" className="size-5" />}
-        title="Проект не найден"
+        title="Чат не найден"
         description="Возможно, он удалён или принадлежит другому пользователю"
         className="flex-1"
         action={
           <Link to="/projects">
-            <Button variant="secondary">Вернуться к проектам</Button>
+            <Button variant="secondary">Вернуться к чатам</Button>
           </Link>
         }
       />
@@ -77,7 +77,15 @@ export function ProjectPage() {
       />
 
       <div className="flex flex-1 flex-col">
-        <RequirementWorkspace projectId={projectId} versions={versions} project={project} />
+        <RequirementWorkspace
+          key={projectId}
+          projectId={projectId}
+          versions={versions}
+          project={project}
+          hasMore={requirementsQuery.hasNextPage}
+          loadingMore={requirementsQuery.isFetchingNextPage}
+          onLoadMore={() => void requirementsQuery.fetchNextPage()}
+        />
       </div>
     </div>
   )

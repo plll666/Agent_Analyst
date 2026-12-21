@@ -26,3 +26,14 @@ class LLMResponseError(LLMError):
     def __init__(self, message: str, problems: list[str]) -> None:
         super().__init__(message)
         self.problems = problems
+
+
+def public_llm_error(error: BaseException) -> str:
+    """Return an application-owned message, never provider bodies or configuration values."""
+    if isinstance(error, ReasoningUnsupportedError):
+        return "Провайдер не поддерживает выбранный режим рассуждений"
+    if isinstance(error, LLMConfigurationError):
+        return "Проверьте настройки провайдера LLM"
+    if isinstance(error, LLMResponseError):
+        return "Ответ LLM не прошёл проверку формата или модели"
+    return "Не удалось выполнить запрос к LLM. Повторите попытку позже"

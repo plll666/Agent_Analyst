@@ -333,7 +333,7 @@ async def test_schema_errors_are_kept_in_the_error_detail() -> None:
     assert iteration.model is None
     assert iteration.result is not None
     detail = iteration.result.error_detail or ""
-    assert "validation error" in detail.lower()
+    assert "не прошёл проверку" in detail.lower()
 
 
 async def test_same_gate_problems_stop_the_chain() -> None:

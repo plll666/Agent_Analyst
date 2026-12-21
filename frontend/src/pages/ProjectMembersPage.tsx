@@ -26,7 +26,7 @@ export function ProjectMembersPage() {
   const members = membersQuery.data ?? []
   const canManage = project?.permissions?.manage_members ?? project?.my_role === 'OWNER'
 
-  useDocumentTitle(project ? `${project.name} · Команда` : 'Команда проекта')
+  useDocumentTitle(project ? `${project.name} · Команда` : 'Команда чата')
 
   if (projectQuery.isPending || membersQuery.isPending) {
     return (
@@ -50,7 +50,7 @@ export function ProjectMembersPage() {
         }
         action={
           <Link to={`/projects/${projectId}`}>
-            <Button variant="secondary">К проекту</Button>
+            <Button variant="secondary">К чату</Button>
           </Link>
         }
       />
@@ -72,7 +72,7 @@ export function ProjectMembersPage() {
         <section className="overflow-hidden rounded-card border border-line bg-surface/70 shadow-card">
           <div className="border-b border-line px-5 py-4">
             <h2 className="text-sm font-semibold">Участники</h2>
-            <p className="mt-1 text-xs text-subtle">Доступ к требованиям и результатам проекта</p>
+            <p className="mt-1 text-xs text-subtle">Доступ к требованиям и результатам чата</p>
           </div>
           <ul className="divide-y divide-line">
             {members.map((member) => (
@@ -171,7 +171,7 @@ export function ProjectMembersPage() {
                 <option value="VIEWER">Наблюдатель</option>
               </select>
               <Button type="submit" loading={actions.add.isPending} disabled={!email.trim()}>
-                Добавить в проект
+                Добавить в чат
               </Button>
             </form>
           ) : null}

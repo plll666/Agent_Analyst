@@ -127,7 +127,7 @@ describe('decodeUser', () => {
 })
 
 describe('decodeProject', () => {
-  it('читает проект с описанием', () => {
+  it('читает чат с описанием', () => {
     const project = decodeProject({
       id: 'p-1',
       name: 'Модуль заявок',
@@ -141,7 +141,7 @@ describe('decodeProject', () => {
     expect(project.description).toBe('Создание и согласование')
   })
 
-  it('принимает проект без описания', () => {
+  it('принимает чат без описания', () => {
     const project = decodeProject({
       id: 'p-1',
       name: 'Модуль заявок',

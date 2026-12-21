@@ -29,9 +29,9 @@ from app.agent.budget import (
     active_budget,
     use_analysis_budget,
 )
-from app.agent.errors import LLMError, LLMResponseError, ReasoningUnsupportedError
+from app.agent.errors import LLMError, LLMResponseError, ReasoningUnsupportedError, public_llm_error
 from app.agent.generation import GenerationProfile, RunConfigSnapshot
-from app.agent.graph import CheckProperty, CycleLimits, Iteration, run_iteration
+from app.agent.graph import AuditHandler, CheckProperty, CycleLimits, Iteration, run_iteration
 from app.agent.llm import LLMClient
 from app.agent.metrics import collect_llm_metrics, llm_call_context
 from app.agent.prompts import (
@@ -350,7 +350,7 @@ async def generate_fix_proposal(
     ):
         raise
     except LLMResponseError as error:
-        detail = "; ".join(error.problems) or str(error)
+        detail = public_llm_error(error)
         return FixProposalDraft(
             status="GENERATION_FAILED",
             explanation=detail,
@@ -359,7 +359,7 @@ async def generate_fix_proposal(
     except (LLMError, ValidationError) as error:
         return FixProposalDraft(
             status="GENERATION_FAILED",
-            explanation=str(error),
+            explanation=public_llm_error(error),
             reason_code=REASON_LLM_UNAVAILABLE,
         )
 
@@ -463,7 +463,7 @@ async def review_fix_intent(
     except (LLMResponseError, LLMError, ValidationError) as error:
         return IntentReview(
             status="UNKNOWN",
-            explanation=f"Не удалось подтвердить сохранение смысла правила: {error}",
+            explanation=public_llm_error(error),
         )
 
     return IntentReview(status=wire.status, explanation=wire.explanation.strip())
@@ -483,6 +483,7 @@ async def validate_fix_proposal(
     emit_stage: StageEmitter | None = None,
     generation: GenerationProfile | None = None,
     budget: AnalysisBudget | None = None,
+    on_audit: AuditHandler | None = None,
 ) -> FixValidationResult:
     """Проверить кандидата полным циклом ``build/gate/audit/TLC/explain`` + ``intent_review``."""
     if (
@@ -506,6 +507,7 @@ async def validate_fix_proposal(
         emit_stage=emit_stage,
         generation=generation,
         budget=budget,
+        on_audit=on_audit,
     )
 
     with (

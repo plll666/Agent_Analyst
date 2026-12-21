@@ -1,3 +1,4 @@
+import { fetchPage } from '../../lib/pagination'
 import { apiRequest, HTTP_METHODS } from '../../lib/apiClient'
 import {
   decodeCollection,
@@ -23,6 +24,15 @@ export const fetchModelVersions = (projectId: string): Promise<ModelVersion[]> =
 
 export const fetchVerifications = (projectId: string): Promise<Verification[]> =>
   apiRequest(`/projects/${projectId}/verifications`, decodeCollection(decodeVerification))
+
+export const fetchModelPage = (projectId: string, cursor: string | null, signal: AbortSignal) =>
+  fetchPage(modelsPath(projectId), decodeModelVersion, cursor, signal)
+
+export const fetchVerificationPage = (
+  projectId: string,
+  cursor: string | null,
+  signal: AbortSignal,
+) => fetchPage(`/projects/${projectId}/verifications`, decodeVerification, cursor, signal)
 
 export interface StartAnalysisPayload {
   requirementId: string | null
@@ -82,6 +92,7 @@ export const fetchAnalysisEvents = (
   projectId: string,
   verificationId: string,
   afterSeq = 0,
+  signal?: AbortSignal,
 ): Promise<AnalysisEventPage> =>
   apiRequest(
     `/projects/${projectId}/verifications/${verificationId}/events?after_seq=${afterSeq}&limit=500`,
@@ -124,6 +135,7 @@ export const fetchAnalysisEvents = (
         has_more: source['has_more'] === true,
       }
     },
+    signal ? { signal } : {},
   )
 
 export const fetchLlmCapabilities = (): Promise<LlmCapabilities> =>

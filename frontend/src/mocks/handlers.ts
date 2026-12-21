@@ -40,7 +40,7 @@ const unauthorized = () =>
   errorResponse(401, 'UNAUTHENTICATED', 'Сессия закончилась. Войдите заново.')
 
 const notFound = () =>
-  errorResponse(404, 'NOT_FOUND', 'Проект не найден или принадлежит другому пользователю')
+  errorResponse(404, 'NOT_FOUND', 'Чат не найден или принадлежит другому пользователю')
 
 const validationError = (message: string) => errorResponse(422, 'VALIDATION_ERROR', message)
 
@@ -281,7 +281,7 @@ export const mockHandlers = [
     const description = trimmedOrNull(readString(source, 'description'))
 
     if (name === '') {
-      return validationError('Укажите название проекта')
+      return validationError('Укажите название чата')
     }
 
     if (name.length > MAX_PROJECT_NAME_LENGTH) {
@@ -330,7 +330,7 @@ export const mockHandlers = [
     const name = (readString(source, 'name') ?? '').trim()
 
     if (name === '' || name.length > MAX_PROJECT_NAME_LENGTH) {
-      return validationError('Название проекта не заполнено или слишком длинное')
+      return validationError('Название чата не заполнено или слишком длинное')
     }
 
     return HttpResponse.json(

@@ -24,7 +24,7 @@ export function ProjectCard({ project }: ProjectCardProps) {
       </div>
 
       <p className="line-clamp-2 min-h-10 text-sm leading-relaxed text-muted">
-        {project.description ?? 'Без описания — откройте проект и добавьте требование'}
+        {project.description ?? 'Без описания — откройте чат и добавьте требование'}
       </p>
 
       <p className="mt-auto text-xs text-subtle">Обновлён {formatDateTime(project.updated_at)}</p>

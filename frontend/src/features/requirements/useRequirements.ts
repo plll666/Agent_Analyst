@@ -1,14 +1,17 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient, type InfiniteData } from '@tanstack/react-query'
 
+import type { CollectionPage } from '../../lib/pagination'
 import { useToast } from '../../lib/toastContext'
 import { queryKeys } from '../../lib/queryKeys'
 import type { Requirement, RequirementPayload } from '../../types/api'
 import {
   createRequirement,
   fetchImportCapabilities,
-  fetchRequirements,
+  fetchRequirementPage,
   importRequirementFile,
 } from './requirementsApi'
+import { usePagedCollection } from '../../lib/pagination'
+import { publishRequirement } from './requirementCache'
 
 export function useImportCapabilities(projectId: string) {
   return useQuery({
@@ -21,9 +24,9 @@ export function useImportCapabilities(projectId: string) {
 }
 
 export function useRequirements(projectId: string) {
-  return useQuery({
+  return usePagedCollection({
     queryKey: queryKeys.requirements(projectId),
-    queryFn: () => fetchRequirements(projectId),
+    queryFn: (cursor, signal) => fetchRequirementPage(projectId, cursor, signal),
     enabled: projectId !== '',
   })
 }
@@ -34,11 +37,15 @@ export function useSaveRequirement(projectId: string) {
 
   return useMutation({
     mutationFn: (payload: RequirementPayload) => createRequirement(projectId, payload),
-    onSuccess: (requirement) => {
+    onSuccess: async (requirement) => {
       const alreadyExists = (
-        queryClient.getQueryData<Requirement[]>(queryKeys.requirements(projectId)) ?? []
+        queryClient
+          .getQueryData<InfiniteData<CollectionPage<Requirement>>>(
+            queryKeys.requirements(projectId),
+          )
+          ?.pages.flatMap((page) => page.items) ?? []
       ).some((version) => version.id === requirement.id)
-      void queryClient.invalidateQueries({ queryKey: queryKeys.requirements(projectId) })
+      await publishRequirement(queryClient, projectId, requirement)
       push({
         tone: 'success',
         title: alreadyExists ? 'Текст уже сохранён' : `Версия ${requirement.version} сохранена`,

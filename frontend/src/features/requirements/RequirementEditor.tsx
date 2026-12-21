@@ -1,7 +1,9 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import type { KeyboardEvent } from 'react'
 
+import { useRequirementDraft } from './useRequirementDraft'
+import { DraftNavigationGuard } from './DraftNavigationGuard'
 import { Badge } from '../../components/Badge'
 import { Button } from '../../components/Button'
 import { Textarea } from '../../components/Textarea'
@@ -30,6 +32,7 @@ export interface RequirementEditorProps {
   canEdit: boolean
   onGoToCurrent: () => void
   onSaved: (requirement: Requirement) => void
+  onDirtyChange?: (dirty: boolean) => void
 }
 
 export function RequirementEditor({
@@ -39,6 +42,7 @@ export function RequirementEditor({
   canEdit,
   onGoToCurrent,
   onSaved,
+  onDirtyChange,
 }: RequirementEditorProps) {
   const saveMutation = useSaveRequirement(projectId)
   const importMutation = useImportRequirement(projectId)
@@ -52,30 +56,37 @@ export function RequirementEditor({
   const { push } = useToast()
   const queryClient = useQueryClient()
   const textAreaRef = useRef<HTMLTextAreaElement>(null)
-  const [text, setText] = useState(requirement?.raw_text ?? '')
-  const [sourceImportId, setSourceImportId] = useState<string | null>(null)
-  const [sourceFilename, setSourceFilename] = useState<string | null>(null)
-  const [importedText, setImportedText] = useState<string | null>(null)
-  const [importWarnings, setImportWarnings] = useState<string[]>([])
-  const [pageCount, setPageCount] = useState<number | null>(null)
-  const [conflict, setConflict] = useState(false)
-  const [isDragging, setIsDragging] = useState(false)
-
   const isDraft = requirement === null
   const isEditable = canEdit && (isDraft || requirement.is_current)
+  const actor = queryClient.getQueryData<{ id: string }>(queryKeys.session)?.id ?? 'session'
+  const { draft, setDraft, hasChanges, reset, storageFailed } = useRequirementDraft(
+    `requirement-draft:${actor}:${projectId}`,
+    requirement,
+    isEditable,
+  )
+  const { text, sourceImportId, sourceFilename, importedText, importWarnings, pageCount } = draft
+  const [saveConflict, setSaveConflict] = useState(false)
+  const [isDragging, setIsDragging] = useState(false)
+  const conflict = saveConflict || (hasChanges && draft.baseId !== (currentRequirement?.id ?? null))
   const formats = capabilitiesQuery.data?.formats ?? ['txt', 'docx']
   const maxBytes = capabilitiesQuery.data?.max_file_bytes ?? 10 * 1024 * 1024
-  const baseline = (requirement?.raw_text ?? '').trim()
   const trimmed = text.trim()
-
-  const hasChanges =
-    trimmed !== baseline ||
-    (sourceImportId !== null && sourceImportId !== (requirement?.source_import_id ?? null))
-  const canSave = isEditable && hasChanges && trimmed !== '' && !saveMutation.isPending
-  const nextVersion = (requirement?.version ?? 0) + 1
+  const canSave =
+    isEditable &&
+    hasChanges &&
+    !conflict &&
+    trimmed !== '' &&
+    !saveMutation.isPending &&
+    !importMutation.isPending
+  const nextVersion = (currentRequirement?.version ?? 0) + 1
   const words = trimmed === '' ? 0 : trimmed.split(/\s+/u).length
 
+  useEffect(() => {
+    onDirtyChange?.(hasChanges)
+  }, [hasChanges, onDirtyChange])
+
   const handleSave = async () => {
+    if (!canSave) return
     const error = validateRequirementText(trimmed)
 
     if (error !== null) {
@@ -86,14 +97,15 @@ export function RequirementEditor({
     try {
       const saved = await saveMutation.mutateAsync({
         raw_text: trimmed,
-        base_requirement_id: currentRequirement?.id ?? null,
+        base_requirement_id: draft.baseId,
         ...(sourceImportId === null ? {} : { source_import_id: sourceImportId }),
       })
+      reset(saved)
       onSaved(saved)
-      setConflict(false)
+      setSaveConflict(false)
     } catch (error) {
       if (error instanceof ApiError && error.status === 409) {
-        setConflict(true)
+        setSaveConflict(true)
         void queryClient.invalidateQueries({ queryKey: queryKeys.requirements(projectId) })
         push({
           tone: 'danger',
@@ -111,7 +123,8 @@ export function RequirementEditor({
   }
 
   const handleImport = async (file: File | undefined) => {
-    if (file === undefined) return
+    if (file === undefined || importMutation.isPending || saveMutation.isPending) return
+    if (hasChanges && !window.confirm('Заменить введённый текст содержимым файла?')) return
     const extension = file.name.split('.').at(-1)?.toLowerCase()
     if (!formats.includes(extension as 'txt' | 'docx' | 'pdf')) {
       push({
@@ -131,12 +144,15 @@ export function RequirementEditor({
     }
     try {
       const imported = await importMutation.mutateAsync(file)
-      setText(imported.raw_text)
-      setSourceImportId(imported.id)
-      setSourceFilename(imported.filename)
-      setImportedText(imported.raw_text)
-      setImportWarnings(imported.warnings.map((warning) => warning.message))
-      setPageCount(imported.page_count ?? null)
+      setDraft((previous) => ({
+        ...previous,
+        text: imported.raw_text,
+        sourceImportId: imported.id,
+        sourceFilename: imported.filename,
+        importedText: imported.raw_text,
+        importWarnings: imported.warnings.map((warning) => warning.message),
+        pageCount: imported.page_count ?? null,
+      }))
       push({
         tone: 'success',
         title: 'Текст извлечён',
@@ -163,10 +179,11 @@ export function RequirementEditor({
 
   return (
     <section className="flex min-w-0 flex-col rounded-card border border-line bg-surface/70 shadow-card">
+      <DraftNavigationGuard dirty={hasChanges} />
       <header className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-5 py-3.5">
         <div className="flex items-center gap-3">
           <h2 className="text-sm font-semibold tracking-tight">Текст требования</h2>
-          {isDraft ? (
+          {isDraft || hasChanges ? (
             <Badge tone="bone">Черновик</Badge>
           ) : (
             <Badge tone="neutral">Версия {requirement.version}</Badge>
@@ -205,6 +222,27 @@ export function RequirementEditor({
               <pre className="mt-3 max-h-56 overflow-auto whitespace-pre-wrap font-mono text-xs text-muted">
                 {currentRequirement.raw_text}
               </pre>
+              <Button
+                size="sm"
+                variant="secondary"
+                className="mt-3"
+                onClick={() => {
+                  if (
+                    !window.confirm(
+                      'Вы объединили свои изменения с новой серверной версией? После подтверждения можно сохранить результат.',
+                    )
+                  )
+                    return
+                  setDraft((previous) => ({
+                    ...previous,
+                    baseId: currentRequirement.id,
+                    baseline: currentRequirement.raw_text,
+                  }))
+                  setSaveConflict(false)
+                }}
+              >
+                Сохранять поверх этой версии
+              </Button>
             </details>
           ) : null}
         </div>
@@ -306,10 +344,10 @@ export function RequirementEditor({
           aria-label="Текст требования"
           value={text}
           rows={18}
-          readOnly={!isEditable}
+          readOnly={!isEditable || importMutation.isPending || saveMutation.isPending}
           spellCheck={false}
           placeholder={PLACEHOLDER}
-          onChange={(event) => setText(event.target.value)}
+          onChange={(event) => setDraft((previous) => ({ ...previous, text: event.target.value }))}
           onKeyDown={handleKeyDown}
           className={cn(
             'min-h-[46dvh] font-mono text-mono-body leading-relaxed @lg:min-h-[58dvh]',
@@ -324,6 +362,13 @@ export function RequirementEditor({
         ) : null}
       </div>
 
+      {hasChanges && (
+        <p role="status" className="px-5 pb-3 text-xs text-muted">
+          {storageFailed
+            ? 'Не удалось сохранить черновик в браузере. Сохраните версию перед уходом.'
+            : 'Черновик сохранён в этой вкладке. Чтобы добавить его в историю, сохраните версию.'}
+        </p>
+      )}
       <footer className="flex flex-wrap items-center justify-between gap-3 border-t border-line px-5 py-3.5">
         <div className="text-xs text-subtle">
           <span>{text.length} символов</span>

@@ -1,6 +1,6 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Response, status
+from fastapi import APIRouter, Cookie, Depends, Response, status
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -8,9 +8,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.auth import (
     MIN_PASSWORD_LENGTH,
     PASSWORD_DUMMY_HASH,
+    SESSION_COOKIE,
     clear_session_cookie,
     get_current_user,
     hash_password,
+    revoke_session,
     set_session_cookie,
     verify_password,
 )
@@ -74,7 +76,8 @@ async def register(
         raise ApiError(status.HTTP_409_CONFLICT, EMAIL_TAKEN, "Email уже занят") from duplicate
     await users.touch_last_login(session, created.id)
     await session.refresh(created)
-    set_session_cookie(response, created.id)
+    await set_session_cookie(response, created.id, session)
+    await session.commit()
     return _to_out(created)
 
 
@@ -99,13 +102,20 @@ async def login(
         )
     await users.touch_last_login(session, found.id)
     await session.refresh(found)
-    set_session_cookie(response, found.id)
+    await set_session_cookie(response, found.id, session)
+    await session.commit()
     return _to_out(found)
 
 
 @router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
-async def logout(response: Response) -> None:
-    """Сбросить cookie сессии."""
+async def logout(
+    response: Response,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    session_token: Annotated[str | None, Cookie(alias=SESSION_COOKIE)] = None,
+) -> None:
+    """Revoke the current server session and remove its cookie."""
+    await revoke_session(session, session_token)
+    await session.commit()
     clear_session_cookie(response)
 
 

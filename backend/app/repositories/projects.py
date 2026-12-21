@@ -151,7 +151,12 @@ async def add_requirement_version(
 
 
 async def list_requirements(
-    session: AsyncSession, project_id: uuid.UUID, owner_id: uuid.UUID
+    session: AsyncSession,
+    project_id: uuid.UUID,
+    owner_id: uuid.UUID,
+    *,
+    limit: int = 50,
+    before: int | None = None,
 ) -> list[Requirement]:
     """Версии требований по убыванию номера."""
     statement = (
@@ -159,7 +164,10 @@ async def list_requirements(
         .join(Project, Project.id == Requirement.project_id)
         .where(Requirement.project_id == project_id, accessible_projects(owner_id))
         .order_by(Requirement.version.desc())
+        .limit(limit)
     )
+    if before is not None:
+        statement = statement.where(Requirement.version < before)
     return list(await session.scalars(statement))
 
 

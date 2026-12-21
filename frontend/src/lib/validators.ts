@@ -33,7 +33,7 @@ export const validateProjectName = (value: string): string | null => {
   const trimmed = value.trim()
 
   if (trimmed === '') {
-    return 'Укажите название проекта'
+    return 'Укажите название чата'
   }
 
   if (trimmed.length > MAX_PROJECT_NAME_LENGTH) {

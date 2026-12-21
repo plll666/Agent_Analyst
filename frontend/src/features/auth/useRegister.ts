@@ -15,7 +15,7 @@ export function useRegister() {
       push({
         tone: 'success',
         title: 'Аккаунт создан',
-        description: 'Можно переходить к первому проекту',
+        description: 'Можно переходить к первому чату',
       })
     },
   })

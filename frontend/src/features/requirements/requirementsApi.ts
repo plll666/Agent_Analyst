@@ -11,12 +11,19 @@ import type {
   RequirementImportCapabilities,
   RequirementPayload,
 } from '../../types/api'
+import { fetchPage } from '../../lib/pagination'
 import { ApiError } from '../../lib/errors'
 
 const requirementsPath = (projectId: string): string => `/projects/${projectId}/requirements`
 
 export const fetchRequirements = (projectId: string): Promise<Requirement[]> =>
   apiRequest(requirementsPath(projectId), decodeCollection(decodeRequirement))
+
+export const fetchRequirementPage = (
+  projectId: string,
+  cursor: string | null,
+  signal: AbortSignal,
+) => fetchPage(requirementsPath(projectId), decodeRequirement, cursor, signal)
 
 export const createRequirement = (
   projectId: string,

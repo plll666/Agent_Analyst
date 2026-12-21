@@ -78,7 +78,7 @@ export function LoginPage() {
 
       {sessionExpired ? (
         <div className="mt-5 rounded-field border border-danger/30 bg-surface-danger px-3.5 py-3 text-sm text-muted">
-          Сессия закончилась. Войдите заново — проекты на месте.
+          Сессия закончилась. Войдите заново — чаты на месте.
         </div>
       ) : null}
 

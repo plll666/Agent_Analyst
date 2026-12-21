@@ -4,7 +4,6 @@ import { useGSAP } from '@gsap/react'
 import gsap from 'gsap'
 
 import { ANIMATION, MOTION_MEDIA } from '../../lib/motion'
-import { queryKeys } from '../../lib/queryKeys'
 import { useToast } from '../../lib/toastContext'
 import { toUserMessage } from '../../lib/errors'
 import { Button } from '../../components/Button'
@@ -13,24 +12,36 @@ import { RequirementEditor } from './RequirementEditor'
 import { VersionHistory } from './VersionHistory'
 import { VersionCompare } from './VersionCompare'
 import { restoreRequirement } from './requirementsApi'
+import { publishRequirement } from './requirementCache'
 
 export interface RequirementWorkspaceProps {
   projectId: string
   versions: Requirement[]
   project: Project
+  hasMore?: boolean | undefined
+  loadingMore?: boolean | undefined
+  onLoadMore?: (() => void) | undefined
 }
 
-export function RequirementWorkspace({ projectId, versions, project }: RequirementWorkspaceProps) {
+export function RequirementWorkspace({
+  projectId,
+  versions,
+  project,
+  hasMore,
+  loadingMore,
+  onLoadMore,
+}: RequirementWorkspaceProps) {
   const rootRef = useRef<HTMLDivElement>(null)
   const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [dirty, setDirty] = useState(false)
   const client = useQueryClient()
   const { push } = useToast()
   const currentVersion = versions.find((version) => version.is_current) ?? null
   const restore = useMutation({
     mutationFn: (versionId: string) => restoreRequirement(projectId, versionId, currentVersion!.id),
-    onSuccess: (requirement) => {
+    onSuccess: async (requirement) => {
+      await publishRequirement(client, projectId, requirement)
       setSelectedId(null)
-      void client.invalidateQueries({ queryKey: queryKeys.requirements(projectId) })
       push({
         tone: 'success',
         title:
@@ -77,13 +88,22 @@ export function RequirementWorkspace({ projectId, versions, project }: Requireme
         })
       })
     },
-    { scope: rootRef, dependencies: [versions.length] },
+    { scope: rootRef, dependencies: [versions.length], revertOnUpdate: true },
   )
 
-  const handleSelect = (version: Requirement) => setSelectedId(version.id)
-  const handleGoToCurrent = () => setSelectedId(null)
-
-  const handleSaved = (requirement: Requirement) => setSelectedId(requirement.id)
+  const selectVersion = (id: string | null) => {
+    if (
+      dirty &&
+      !window.confirm('Открыть другую версию? Несохранённый черновик останется в этой вкладке.')
+    )
+      return
+    setSelectedId(id)
+    setDirty(false)
+  }
+  const handleSelect = (version: Requirement) =>
+    selectVersion(version.is_current ? null : version.id)
+  const handleGoToCurrent = () => selectVersion(null)
+  const handleSaved = () => setSelectedId(null)
 
   return (
     <div
@@ -100,11 +120,18 @@ export function RequirementWorkspace({ projectId, versions, project }: Requireme
             versions={versions}
             selectedId={selectedVersion?.id ?? null}
             onSelect={handleSelect}
+            hasMore={hasMore}
+            loadingMore={loadingMore}
+            onLoadMore={onLoadMore}
           />
         </div>
       ) : null}
 
-      <div data-panel="editor" key={selectedId ?? 'current'} className="flex flex-col gap-4">
+      <div
+        data-panel="editor"
+        key={selectedId === null ? 'current' : (selectedVersion?.id ?? 'draft')}
+        className="flex flex-col gap-4"
+      >
         <RequirementEditor
           projectId={projectId}
           requirement={selectedVersion}
@@ -112,6 +139,7 @@ export function RequirementWorkspace({ projectId, versions, project }: Requireme
           canEdit={project.permissions?.edit_requirements !== false}
           onGoToCurrent={handleGoToCurrent}
           onSaved={handleSaved}
+          onDirtyChange={setDirty}
         />
         {selectedVersion && currentVersion && selectedVersion.id !== currentVersion.id ? (
           <>
@@ -121,7 +149,10 @@ export function RequirementWorkspace({ projectId, versions, project }: Requireme
                 variant="secondary"
                 className="self-start"
                 loading={restore.isPending}
-                onClick={() => restore.mutate(selectedVersion.id)}
+                onClick={() => {
+                  if (!dirty || window.confirm('Восстановить версию из истории?'))
+                    restore.mutate(selectedVersion.id)
+                }}
               >
                 Создать новую версию из этого текста
               </Button>

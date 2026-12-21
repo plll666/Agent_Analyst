@@ -49,7 +49,8 @@ export interface Requirement {
   fragments?: RequirementFragment[]
   created_by?: { id: string; display_name: string | null } | null
   parent_requirement_id?: string | null
-  origin?: 'MANUAL' | 'IMPORT' | 'CLARIFICATION' | 'RESTORE' | 'AGENT_FIX' | 'UNKNOWN'
+  origin?:
+    'MANUAL' | 'IMPORT' | 'CLARIFICATION' | 'RESTORE' | 'AGENT_FIX' | 'FIX_ACCEPTED' | 'UNKNOWN'
   restored_from_id?: string | null
   text_sha256?: string
 }
@@ -269,6 +270,7 @@ export interface BehavioralModel {
 }
 
 export interface ModelVersion {
+  fix_proposal_id?: string | null
   id: string
   project_id: string
   version: number
@@ -353,6 +355,8 @@ export interface AnalysisEventPage {
 export type SubmissionMode = 'CREATED' | 'REUSED' | 'IN_PROGRESS'
 
 export interface Verification {
+  fix_proposal_id?: string | null
+  input_kind?: 'FIX_CANDIDATE' | 'REQUIREMENT'
   id: string
   project_id: string
   model_version_id: string | null

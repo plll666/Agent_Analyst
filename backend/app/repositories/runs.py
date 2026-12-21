@@ -2,7 +2,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
@@ -129,7 +129,11 @@ async def latest_model_version(
     statement = (
         select(ModelVersion)
         .join(Project, Project.id == ModelVersion.project_id)
-        .where(ModelVersion.project_id == project_id, accessible_projects(owner_id))
+        .where(
+            ModelVersion.project_id == project_id,
+            ModelVersion.fix_proposal_id.is_(None),
+            accessible_projects(owner_id),
+        )
         .order_by(ModelVersion.version.desc())
         .limit(1)
     )
@@ -137,7 +141,12 @@ async def latest_model_version(
 
 
 async def list_models_for_owner(
-    session: AsyncSession, project_id: uuid.UUID, owner_id: uuid.UUID
+    session: AsyncSession,
+    project_id: uuid.UUID,
+    owner_id: uuid.UUID,
+    *,
+    limit: int = 50,
+    before: int | None = None,
 ) -> list[ModelVersion]:
     """Версии модели по убыванию."""
     statement = (
@@ -145,7 +154,10 @@ async def list_models_for_owner(
         .join(Project, Project.id == ModelVersion.project_id)
         .where(ModelVersion.project_id == project_id, accessible_projects(owner_id))
         .order_by(ModelVersion.version.desc())
+        .limit(limit)
     )
+    if before is not None:
+        statement = statement.where(ModelVersion.version < before)
     return list(await session.scalars(statement))
 
 
@@ -230,15 +242,28 @@ async def create_pending_verification(
 
 
 async def list_verifications(
-    session: AsyncSession, project_id: uuid.UUID, owner_id: uuid.UUID
+    session: AsyncSession,
+    project_id: uuid.UUID,
+    owner_id: uuid.UUID,
+    *,
+    limit: int = 50,
+    before: uuid.UUID | None = None,
 ) -> list[Verification]:
     """Прогоны проекта, новые сверху."""
     statement = (
         select(Verification)
         .join(Project, Project.id == Verification.project_id)
         .where(Verification.project_id == project_id, accessible_projects(owner_id))
-        .order_by(Verification.created_at.desc())
+        .order_by(Verification.created_at.desc(), Verification.id.desc())
+        .limit(limit)
     )
+    if before is not None:
+        anchor = await session.get(Verification, before)
+        if anchor is None or anchor.project_id != project_id:
+            raise ApiError(422, "VALIDATION_ERROR", "Неверный курсор прогонов")
+        statement = statement.where(
+            tuple_(Verification.created_at, Verification.id) < (anchor.created_at, anchor.id)
+        )
     return list(await session.scalars(statement))
 
 

@@ -70,3 +70,17 @@ async def enqueue_analysis(verification_id: str, **kwargs: Any) -> None:
     job = await _pool.enqueue_job(RUN_ANALYSIS, verification_id, _job_id=verification_id, **kwargs)
     if job is not None:
         logger.info("итерация агента по прогону %s поставлена в очередь", verification_id)
+
+
+async def enqueue_proposal(proposal_id: str, *, delivery_seq: int = 0) -> None:
+    """Deliver a durable draft generation without colliding with verification job IDs."""
+    if _pool is None:
+        await open_queue()
+    if _pool is None:
+        raise RuntimeError("Queue unavailable")
+    await _pool.enqueue_job(
+        "generate_proposal",
+        proposal_id,
+        delivery_seq=delivery_seq,
+        _job_id=f"fix-proposal:{proposal_id}:{delivery_seq}",
+    )

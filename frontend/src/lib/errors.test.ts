@@ -17,7 +17,7 @@ describe('ApiError', () => {
   })
 
   it('узнаёт отсутствие ресурса по коду 404', () => {
-    expect(new ApiError(404, API_ERROR_CODES.notFound, 'Проект не найден').isNotFound).toBe(true)
+    expect(new ApiError(404, API_ERROR_CODES.notFound, 'Чат не найден').isNotFound).toBe(true)
   })
 })
 

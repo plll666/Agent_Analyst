@@ -1,7 +1,7 @@
 import uuid
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Response, status
+from fastapi import APIRouter, Depends, Query, Response, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -31,7 +31,7 @@ class RequirementIn(BaseModel):
 
 class ProjectOut(BaseModel):
     feature_capabilities: dict[str, bool] = Field(
-        default_factory=lambda: {"process_graph": True, "fix_proposals": False}
+        default_factory=lambda: {"process_graph": True, "fix_proposals": True}
     )
     owner_id: str
     my_role: str
@@ -184,11 +184,18 @@ async def list_requirements(
     project_id: uuid.UUID,
     session: Annotated[AsyncSession, Depends(get_session)],
     user: Annotated[User, Depends(get_current_user)],
-) -> dict[str, list[RequirementOut]]:
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    before: Annotated[int | None, Query(ge=1)] = None,
+) -> dict[str, Any]:
     """Версии требований по убыванию номера."""
     await _owned_project(session, project_id, user)
-    listed = await projects.list_requirements(session, project_id, user.id)
-    return {"items": [await _requirement_out(item, session) for item in listed]}
+    listed = await projects.list_requirements(
+        session, project_id, user.id, limit=limit + 1, before=before
+    )
+    return {
+        "items": [await _requirement_out(item, session) for item in listed[:limit]],
+        "next_cursor": str(listed[limit - 1].version) if len(listed) > limit else None,
+    }
 
 
 @router.post(

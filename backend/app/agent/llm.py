@@ -36,7 +36,7 @@ import openai
 from instructor import Mode, from_openai
 from instructor.core.client import AsyncInstructor
 from instructor.core.exceptions import InstructorRetryException
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from app.agent import tls
 from app.agent.budget import (
@@ -175,11 +175,11 @@ class LLMSettings:
                 max_output_tokens = int(raw_max_tokens)
             except ValueError as error:
                 raise LLMConfigurationError(
-                    f"LLM_MAX_OUTPUT_TOKENS={raw_max_tokens!r}: ожидается целое положительное число"
+                    "LLM_MAX_OUTPUT_TOKENS: ожидается целое положительное число"
                 ) from error
             if max_output_tokens <= 0:
                 raise LLMConfigurationError(
-                    f"LLM_MAX_OUTPUT_TOKENS={raw_max_tokens!r}: ожидается целое положительное число"
+                    "LLM_MAX_OUTPUT_TOKENS: ожидается целое положительное число"
                 )
         return cls(
             base_url=_api_root(source.get("LLM_BASE_URL", "")),
@@ -276,13 +276,14 @@ class OpenAILLMClient:
         mode = _STRUCTURED_MODES.get(settings.structured_mode)
         if mode is None:
             raise LLMConfigurationError(
-                f"LLM_STRUCTURED_MODE={settings.structured_mode!r}: допустимы "
+                "LLM_STRUCTURED_MODE: допустимы "
                 + ", ".join(sorted(_STRUCTURED_MODES))
             )
         try:
             normalize_adapter_name(settings.reasoning_adapter)
         except ValueError as error:
-            raise LLMConfigurationError(str(error)) from error
+            raise LLMConfigurationError("Некорректный LLM_REASONING_ADAPTER") from error
+        logging.getLogger("instructor").setLevel(logging.CRITICAL)
         self._settings = settings
         self._config_id = llm_config_id(settings)
         self.last_reasoning_confirmation: ReasoningConfirmation = ReasoningConfirmation.UNKNOWN
@@ -542,7 +543,7 @@ class OpenAILLMClient:
                                 reason_code=REASON_REASONING_UNSUPPORTED,
                             )
                         raise ReasoningUnsupportedError(
-                            f"провайдер отклонил параметр рассуждений: {_safe_error_text(refusal)}"
+                            "провайдер отклонил параметр рассуждений"
                         ) from error
 
                     if _is_retryable_refusal(refusal):
@@ -581,7 +582,7 @@ class OpenAILLMClient:
                         error.last_completion,
                         ReasoningConfirmation.UNKNOWN,
                     )
-                    raise LLMError(f"запрос к LLM не удался: {refusal}") from error
+                    raise LLMError("запрос к LLM не удался") from error
                 except openai.OpenAIError as error:
                     if extra_body and _is_reasoning_rejection(error):
                         if (
@@ -595,7 +596,7 @@ class OpenAILLMClient:
                                 reason_code=REASON_REASONING_UNSUPPORTED,
                             )
                         raise ReasoningUnsupportedError(
-                            f"провайдер отклонил параметр рассуждений: {_safe_error_text(error)}"
+                            "провайдер отклонил параметр рассуждений"
                         ) from error
 
                     if _is_retryable_refusal(error):
@@ -628,7 +629,7 @@ class OpenAILLMClient:
                         None,
                         ReasoningConfirmation.UNKNOWN,
                     )
-                    raise LLMError(f"запрос к LLM не удался: {error}") from error
+                    raise LLMError("запрос к LLM не удался") from error
 
                 confirmation = confirm_reasoning(completion, effective_mode)
                 _emit_attempt_metric(
@@ -715,11 +716,11 @@ def _is_reasoning_rejection(error: openai.OpenAIError) -> bool:
     """Проверить, отверг ли провайдер именно параметры рассуждений (400/422)."""
     if not isinstance(error, openai.APIStatusError):
         return False
-    return is_reasoning_rejection_error(error.status_code, _safe_error_text(error))
+    return is_reasoning_rejection_error(error.status_code, _provider_error_text(error))
 
 
-def _safe_error_text(error: openai.OpenAIError) -> str:
-    """Достать краткий текст ошибки HTTP без заголовков авторизации."""
+def _provider_error_text(error: openai.OpenAIError) -> str:
+    """Read provider text for internal classification only; it may contain secrets."""
     body = getattr(error, "body", None)
     if body is not None:
         return str(body)
@@ -738,13 +739,18 @@ def _is_retryable_refusal(error: openai.OpenAIError) -> bool:
 
 
 def _problems(error: InstructorRetryException) -> list[str]:
-    """Собрать тексты ошибок всех неудачных попыток."""
-    problems = [
-        str(attempt.exception).strip()
-        for attempt in getattr(error, "failed_attempts", None) or ()
-        if getattr(attempt, "exception", None) is not None
-    ]
-    return problems or [str(error).strip()]
+    """Collect validation codes without raw provider values."""
+    problems = []
+    for attempt in getattr(error, "failed_attempts", None) or ():
+        failure = getattr(attempt, "exception", None)
+        if failure is None:
+            continue
+        if isinstance(failure, ValidationError):
+            codes = sorted({item["type"] for item in failure.errors()})
+            problems.append("Ответ не соответствует схеме: " + ", ".join(codes))
+        else:
+            problems.append("Не удалось разобрать ответ LLM")
+    return problems or ["Не удалось разобрать ответ LLM"]
 
 
 def _log_call(

@@ -171,7 +171,7 @@ async def test_exhausted_attempts_become_a_response_error() -> None:
         await client.parse(Answer, system="s", user="u", prompt_version="v1", attempts=2)
 
     assert len(raised.value.problems) == 2
-    assert "value" in raised.value.problems[-1]
+    assert "missing" in raised.value.problems[-1]
 
 
 async def test_non_retryable_http_error_becomes_llm_error() -> None:

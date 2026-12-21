@@ -1,33 +1,18 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 
+import { Textarea } from '../../components/Textarea'
+import { RequestIdentity } from '../../lib/requestIdentity'
 import { Button } from '../../components/Button'
 import { apiRequest, HTTP_METHODS } from '../../lib/apiClient'
 import { decodeCollection, decodeRequirement, decodeVerification } from '../../lib/decode'
 import { toUserMessage } from '../../lib/errors'
 import { queryKeys } from '../../lib/queryKeys'
+import { VERIFICATION_STATUS_META } from './verificationStatus'
+import { publishRequirement } from '../requirements/requirementCache'
 import type { Requirement, Verification } from '../../types/api'
 
-interface Proposal {
-  id: string
-  source_verification_id: string
-  source_requirement_id: string
-  status:
-    | 'GENERATING'
-    | 'READY'
-    | 'GENERATION_FAILED'
-    | 'VALIDATING'
-    | 'VALIDATED'
-    | 'ACCEPTED'
-    | 'REJECTED'
-  edits: { original_text: string; replacement_text: string }[]
-  explanation: string | null
-  behavioral_change: string | null
-  assumptions: string[]
-  question: string | null
-  validation_verification_id: string | null
-  intent_review?: { status: 'PRESERVED' | 'CHANGED' | 'UNKNOWN'; explanation: string } | null
-}
+import { decodeProposal, type Proposal } from './fixProposalApi'
 
 const statusLabels: Record<Proposal['status'], string> = {
   GENERATING: 'Готовим предложение',
@@ -37,18 +22,6 @@ const statusLabels: Record<Proposal['status'], string> = {
   VALIDATED: 'Проверка завершена',
   ACCEPTED: 'Принято',
   REJECTED: 'Отклонено',
-}
-
-const decodeProposal = (value: unknown): Proposal => {
-  if (
-    !value ||
-    typeof value !== 'object' ||
-    !('id' in value) ||
-    !('status' in value) ||
-    !('edits' in value)
-  )
-    throw new Error('Некорректное предложение')
-  return value as Proposal
 }
 
 export function FixProposalPanel({
@@ -65,16 +38,25 @@ export function FixProposalPanel({
   const client = useQueryClient()
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [editing, setEditing] = useState<{ id: string; text: string } | null>(null)
+  const revisionRequests = useRef(new RequestIdentity())
   const path = `/projects/${projectId}/fix-proposals`
   const list = useQuery({
-    queryKey: ['fix-proposals', projectId],
-    queryFn: () => apiRequest(path, decodeCollection(decodeProposal)),
-    refetchInterval: (query) =>
-      (query.state.data ?? []).some(
+    queryKey: ['fix-proposals', projectId, verification.id],
+    queryFn: () =>
+      apiRequest(
+        `${path}?source_verification_id=${verification.id}`,
+        decodeCollection(decodeProposal),
+      ),
+    refetchInterval: (query) => {
+      if (query.state.error) return false
+      if (!query.state.data?.length) return query.state.dataUpdateCount < 30 ? 2000 : false
+      return query.state.data.some(
         (item) => item.status === 'GENERATING' || item.status === 'VALIDATING',
       )
         ? 2000
-        : false,
+        : false
+    },
     retry: false,
   })
   const proposal =
@@ -84,8 +66,9 @@ export function FixProposalPanel({
   const validation = useQuery({
     queryKey: ['proposal-validation', projectId, proposal?.validation_verification_id],
     queryFn: () =>
-      apiRequest(`/projects/${projectId}/verifications`, decodeCollection(decodeVerification)).then(
-        (items) => items.find((item) => item.id === proposal?.validation_verification_id) ?? null,
+      apiRequest(
+        `/projects/${projectId}/verifications/${proposal?.validation_verification_id}`,
+        decodeVerification,
       ),
     enabled: proposal?.validation_verification_id != null,
     refetchInterval: proposal?.status === 'VALIDATING' ? 2000 : false,
@@ -105,6 +88,28 @@ export function FixProposalPanel({
       ),
     onSuccess: (item) => {
       setSelectedId(item.id)
+      refresh()
+    },
+    onError: (failure) => setError(toUserMessage(failure)),
+  })
+  const revise = useMutation({
+    mutationFn: (payload: { id: string; candidate_text: string; base_candidate_sha256: string }) =>
+      apiRequest(`${path}/${payload.id}/revisions`, decodeProposal, {
+        method: HTTP_METHODS.post,
+        body: {
+          candidate_text: payload.candidate_text,
+          base_candidate_sha256: payload.base_candidate_sha256,
+        },
+        idempotencyKey: revisionRequests.current.key(payload),
+      }),
+    onSuccess: (item, payload) => {
+      revisionRequests.current.complete(payload)
+      client.setQueryData<Proposal[]>(
+        ['fix-proposals', projectId, verification.id],
+        (items = []) => [item, ...items.filter((entry) => entry.id !== item.id)],
+      )
+      setSelectedId(item.id)
+      setEditing(null)
       refresh()
     },
     onError: (failure) => setError(toUserMessage(failure)),
@@ -129,9 +134,10 @@ export function FixProposalPanel({
         body: { base_requirement_id: currentRequirement?.id },
         idempotencyKey: crypto.randomUUID(),
       }),
-    onSuccess: () => {
+    onSuccess: async (requirement) => {
+      await publishRequirement(client, projectId, requirement)
+      void client.invalidateQueries({ queryKey: queryKeys.verifications(projectId) })
       refresh()
-      void client.invalidateQueries({ queryKey: queryKeys.requirements(projectId) })
     },
     onError: (failure) => setError(toUserMessage(failure)),
   })
@@ -146,6 +152,8 @@ export function FixProposalPanel({
     onError: (failure) => setError(toUserMessage(failure)),
   })
   const canAccept =
+    editing === null &&
+    proposal?.can_accept === true &&
     proposal?.status === 'VALIDATED' &&
     validation.data?.status === 'PROPERTY_HOLDS' &&
     proposal.intent_review?.status === 'PRESERVED' &&
@@ -174,14 +182,47 @@ export function FixProposalPanel({
         )}
       </div>
       {list.isError && <p className="mt-4 text-xs text-danger">{toUserMessage(list.error)}</p>}
+      {!proposal && !list.isError && (
+        <p role="status" className="mt-4 text-sm text-muted">
+          Агент подготовит точечную правку, если её можно предложить без дополнительного
+          бизнес-решения.
+        </p>
+      )}
       {proposal && (
         <div className="mt-5 flex flex-col gap-4">
+          {(list.data?.length ?? 0) > 1 && (
+            <label className="text-xs text-muted">
+              Версия предложения
+              <select
+                aria-label="Версия предложения"
+                className="ms-3 rounded-field border border-line bg-surface p-2"
+                value={proposal.id}
+                disabled={editing !== null}
+                onChange={(event) => setSelectedId(event.target.value)}
+              >
+                {list.data?.map((item, index) => (
+                  <option key={item.id} value={item.id}>
+                    {item.parent_proposal_id ? 'Ручная правка' : 'Предложение агента'} ·{' '}
+                    {list.data.length - index}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="rounded-full border border-bone/30 px-2.5 py-1 font-mono text-xs text-bone">
               {statusLabels[proposal.status]}
             </span>
             <span className="text-xs text-subtle">Отдельный эксперимент</span>
           </div>
+          {proposal.is_stale && proposal.status !== 'ACCEPTED' && (
+            <p
+              role="status"
+              className="rounded-field border border-warning/30 p-3 text-sm text-muted"
+            >
+              Постановка уже изменилась. Для новой правки запустите анализ текущей версии.
+            </p>
+          )}
           {proposal.explanation && (
             <p className="text-sm leading-relaxed text-fg">{proposal.explanation}</p>
           )}
@@ -220,12 +261,97 @@ export function FixProposalPanel({
           {validation.data && (
             <div className="rounded-field border border-line p-3 text-xs text-muted">
               Результат проверки кандидата:{' '}
-              <strong className="text-fg">{validation.data.status}</strong>.{' '}
+              <strong className="text-fg">
+                {VERIFICATION_STATUS_META[validation.data.status].headline}
+              </strong>
+              .{' '}
               {proposal.intent_review?.explanation ?? 'Сохранение смысла свойства не подтверждено.'}
+              {proposal.status === 'VALIDATED' && !proposal.can_accept && (
+                <p className="mt-2 text-warning">
+                  Принятие недоступно: успешность проверки и сохранение смысла должны быть
+                  подтверждены одновременно.
+                </p>
+              )}
             </div>
           )}
+          {canEdit &&
+            !proposal.is_stale &&
+            ['READY', 'VALIDATED'].includes(proposal.status) &&
+            proposal.candidate_text !== null &&
+            (editing?.id === proposal.id ? (
+              <div className="space-y-3 rounded-field border border-line p-3">
+                <label className="text-sm font-medium" htmlFor="candidate-editor">
+                  Текст кандидата
+                </label>
+                <Textarea
+                  id="candidate-editor"
+                  rows={10}
+                  value={editing.text}
+                  disabled={revise.isPending}
+                  onChange={(event) => setEditing({ id: proposal.id, text: event.target.value })}
+                />
+                <p className="text-xs text-muted">
+                  Правка сохранится отдельным кандидатом. Перед принятием потребуется новая
+                  проверка.
+                </p>
+                <div className="flex gap-2">
+                  <Button
+                    size="sm"
+                    loading={revise.isPending}
+                    disabled={
+                      !editing.text.trim() ||
+                      editing.text === proposal.candidate_text ||
+                      !proposal.candidate_sha256
+                    }
+                    onClick={() => {
+                      setError(null)
+                      revise.mutate({
+                        id: proposal.id,
+                        candidate_text: editing.text,
+                        base_candidate_sha256: proposal.candidate_sha256!,
+                      })
+                    }}
+                  >
+                    Сохранить кандидата
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={revise.isPending}
+                    onClick={() => setEditing(null)}
+                  >
+                    Отмена
+                  </Button>
+                </div>
+              </div>
+            ) : (
+              <Button
+                className="self-start"
+                size="sm"
+                variant="secondary"
+                onClick={() => setEditing({ id: proposal.id, text: proposal.candidate_text! })}
+              >
+                Редактировать предложение
+              </Button>
+            ))}
           <div className="flex flex-wrap gap-2">
-            {canEdit && proposal.status === 'READY' && (
+            {canEdit &&
+              !proposal.is_stale &&
+              proposal.status === 'GENERATION_FAILED' &&
+              !proposal.question && (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  loading={create.isPending}
+                  onClick={() => {
+                    setError(null)
+                    create.mutate()
+                  }}
+                >
+                  Повторить предложение
+                </Button>
+              )}
+            {canEdit && editing === null && !proposal.is_stale && proposal.status === 'READY' && (
               <Button
                 size="sm"
                 onClick={() => validate.mutate(proposal.id)}
@@ -234,16 +360,19 @@ export function FixProposalPanel({
                 Проверить кандидата
               </Button>
             )}
-            {canEdit && proposal.status === 'VALIDATED' && (
-              <Button
-                size="sm"
-                onClick={() => validate.mutate(proposal.id)}
-                loading={validate.isPending}
-                variant="secondary"
-              >
-                Проверить снова
-              </Button>
-            )}
+            {canEdit &&
+              editing === null &&
+              !proposal.is_stale &&
+              proposal.status === 'VALIDATED' && (
+                <Button
+                  size="sm"
+                  onClick={() => validate.mutate(proposal.id)}
+                  loading={validate.isPending}
+                  variant="secondary"
+                >
+                  Проверить снова
+                </Button>
+              )}
             {canEdit && canAccept && (
               <Button
                 size="sm"
@@ -253,16 +382,20 @@ export function FixProposalPanel({
                 Принять новую версию
               </Button>
             )}
-            {canEdit && (proposal.status === 'READY' || proposal.status === 'VALIDATED') && (
-              <Button
-                size="sm"
-                variant="subtle"
-                onClick={() => reject.mutate(proposal.id)}
-                loading={reject.isPending}
-              >
-                Отклонить
-              </Button>
-            )}
+            {canEdit &&
+              editing === null &&
+              ['GENERATING', 'READY', 'GENERATION_FAILED', 'VALIDATED'].includes(
+                proposal.status,
+              ) && (
+                <Button
+                  size="sm"
+                  variant="subtle"
+                  onClick={() => reject.mutate(proposal.id)}
+                  loading={reject.isPending}
+                >
+                  Отклонить
+                </Button>
+              )}
           </div>
           <p className="text-xs leading-relaxed text-subtle">
             Исчезновение контрпримера подтверждает только эту проверку модели. Итоговое решение о

@@ -9,13 +9,6 @@ interface ReasoningToggleProps {
   className?: string
 }
 
-/**
- * Выбор «рассуждать перед ответом».
- *
- * Не показывается только тогда, когда бэк подтвердил, что режим недоступен
- * или всегда включён. Подпись
- * объясняет смысл словами, без терминов провайдера.
- */
 export function ReasoningToggle({
   checked,
   onChange,

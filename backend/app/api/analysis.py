@@ -5,14 +5,14 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Request, Response, status
+from fastapi import APIRouter, Depends, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, StringConstraints, ValidationError
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agent.capabilities import ReasoningCapability, detect_reasoning
-from app.agent.errors import ReasoningUnsupportedError
+from app.agent.errors import ReasoningUnsupportedError, public_llm_error
 from app.agent.llm import (
     LLMConfigurationError,
     LLMError,
@@ -84,6 +84,7 @@ class AnalysisAnswerIn(BaseModel):
 
 
 class ModelVersionOut(BaseModel):
+    fix_proposal_id: str | None = None
     id: str
     project_id: str
     version: int
@@ -100,6 +101,7 @@ class ModelVersionOut(BaseModel):
 def _model_out(record: ModelVersion) -> ModelVersionOut:
     return ModelVersionOut(
         id=str(record.id),
+        fix_proposal_id=str(record.fix_proposal_id) if record.fix_proposal_id else None,
         project_id=str(record.project_id),
         version=record.version,
         source=record.source,
@@ -119,6 +121,8 @@ def _verification_out(record: VerificationRecord) -> dict[str, Any]:
     payload.update(
         {
             "id": str(record.id),
+            "fix_proposal_id": str(record.fix_proposal_id) if record.fix_proposal_id else None,
+            "input_kind": "FIX_CANDIDATE" if record.fix_proposal_id else "REQUIREMENT",
             "project_id": str(record.project_id),
             "model_version_id": (str(record.model_version_id) if record.model_version_id else None),
             "requirement_id": (str(record.requirement_id) if record.requirement_id else None),
@@ -184,11 +188,18 @@ async def list_models(
     project_id: uuid.UUID,
     session: Annotated[AsyncSession, Depends(get_session)],
     user: Annotated[User, Depends(get_current_user)],
-) -> dict[str, list[ModelVersionOut]]:
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    before: Annotated[int | None, Query(ge=1)] = None,
+) -> dict[str, Any]:
     """Версии модели проекта по убыванию."""
     await _owned_project(session, project_id, user)
-    listed = await runs.list_models_for_owner(session, project_id, user.id)
-    return {"items": [_model_out(item) for item in listed]}
+    listed = await runs.list_models_for_owner(
+        session, project_id, user.id, limit=limit + 1, before=before
+    )
+    return {
+        "items": [_model_out(item) for item in listed[:limit]],
+        "next_cursor": str(listed[limit - 1].version) if len(listed) > limit else None,
+    }
 
 
 @router.get("/projects/{project_id}/verifications")
@@ -196,16 +207,38 @@ async def list_verifications(
     project_id: uuid.UUID,
     session: Annotated[AsyncSession, Depends(get_session)],
     user: Annotated[User, Depends(get_current_user)],
-) -> dict[str, list[dict[str, Any]]]:
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    before: uuid.UUID | None = None,
+) -> dict[str, Any]:
     """Прогоны проекта, новые сверху."""
     await _owned_project(session, project_id, user)
-    listed = await runs.list_verifications(session, project_id, user.id)
+    listed = await runs.list_verifications(
+        session, project_id, user.id, limit=limit + 1, before=before
+    )
     items = []
-    for record in listed:
+    for record in listed[:limit]:
         item = await _verification_resource(record, session)
         item["active_stages"] = await _active_stages(session, record)
         items.append(item)
-    return {"items": items}
+    return {
+        "items": items,
+        "next_cursor": str(listed[limit - 1].id) if len(listed) > limit else None,
+    }
+
+
+@router.get("/projects/{project_id}/models/{model_id}", response_model=ModelVersionOut)
+async def get_model(
+    project_id: uuid.UUID,
+    model_id: uuid.UUID,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    user: Annotated[User, Depends(get_current_user)],
+) -> ModelVersionOut:
+    """Read an older model without fetching every preceding history page."""
+    await _owned_project(session, project_id, user)
+    model = await session.get(ModelVersion, model_id)
+    if model is None or model.project_id != project_id:
+        raise ApiError(404, NOT_FOUND, "Модель не найдена в этом чате")
+    return _model_out(model)
 
 
 async def _owned_run(
@@ -300,6 +333,7 @@ async def stream_events(
         while not await request.is_disconnected():
             async with session_scope() as event_session:
                 try:
+                    await get_current_user(event_session, request.cookies.get("session"))
                     await require_project(event_session, project_id, user.id)
                 except ApiError:
                     return
@@ -614,6 +648,8 @@ async def answer_analysis(
     record = await runs.get_verification_for_owner(session, verification_id, user.id)
     if record is None or record.project_id != project_id:
         raise ApiError(404, NOT_FOUND, "Прогон не найден в этом проекте")
+    if record.fix_proposal_id:
+        raise ApiError(422, "FIX_CANDIDATE_RUN", "Примите правку или уточните исходную постановку")
     if not record.question:
         raise ApiError(422, VALIDATION_ERROR, "У этого прогона нет вопроса: отвечать не на что")
     if record.root_cause == RootCause.AGENT_ERROR:
@@ -708,7 +744,7 @@ def _resolve_reasoning(
             adapter_name=settings.reasoning_adapter,
         )
     except ReasoningUnsupportedError as error:
-        raise ApiError(422, "REASONING_UNSUPPORTED", str(error)) from error
+        raise ApiError(422, "REASONING_UNSUPPORTED", public_llm_error(error)) from error
     info = ReasoningInfo(
         requested=requested,
         effective_mode=plan.effective_mode,
@@ -806,7 +842,7 @@ async def build_model(
                 datetime.now(UTC) + timedelta(seconds=get_settings().analysis_deadline_seconds),
             )
         except LLMConfigurationError as error:
-            raise ApiError(503, LLM_UNAVAILABLE, str(error)) from error
+            raise ApiError(503, LLM_UNAVAILABLE, public_llm_error(error)) from error
         try:
             record = await model_build.build_model_version(
                 session,
@@ -820,12 +856,11 @@ async def build_model(
         except model_build.ProjectNotFoundError as error:
             raise ApiError(404, NOT_FOUND, str(error)) from error
         except LLMResponseError as error:
-            problems = "; ".join(error.problems)
             raise ApiError(
-                422, VALIDATION_ERROR, f"Агент не смог построить модель: {problems}"
+                422, VALIDATION_ERROR, f"Агент не смог построить модель: {public_llm_error(error)}"
             ) from error
         except LLMError as error:
-            raise ApiError(503, LLM_UNAVAILABLE, f"LLM недоступна: {error}") from error
+            raise ApiError(503, LLM_UNAVAILABLE, public_llm_error(error)) from error
         finally:
             await client.aclose()
         result = _model_out(record)

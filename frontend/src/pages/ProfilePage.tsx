@@ -12,7 +12,7 @@ import { useProfileSummary } from '../features/profile/useProfileSummary'
 import { toUserMessage } from '../lib/errors'
 import {
   formatDateTime,
-  pluralizeProjects,
+  pluralizeChats,
   pluralizeRequirements,
   pluralizeVerifications,
   pluralizeViolations,
@@ -91,7 +91,7 @@ export function ProfilePage() {
     <div className="flex flex-1 flex-col gap-6 lg:gap-8">
       <PageHeader
         backTo="/projects"
-        backLabel="Все проекты"
+        backLabel="Все чаты"
         eyebrow="Личный кабинет"
         title="Профиль"
         description="Данные аккаунта, сводка по работе и настройки интерфейса"
@@ -135,7 +135,7 @@ export function ProfilePage() {
             <div className="grid gap-3 @md:grid-cols-2 @3xl:grid-cols-4">
               <StatTile
                 value={summary.projects_count}
-                label={pluralizeProjects(summary.projects_count)}
+                label={pluralizeChats(summary.projects_count)}
               />
               <StatTile
                 value={summary.requirement_versions_count}
@@ -175,7 +175,7 @@ export function ProfilePage() {
                 Выйти из аккаунта
               </Button>
               <Link to="/projects">
-                <Button variant="ghost">К проектам</Button>
+                <Button variant="ghost">К чатам</Button>
               </Link>
             </div>
           </section>

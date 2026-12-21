@@ -16,7 +16,7 @@ export function SessionExpiryBridge() {
       push({
         tone: 'danger',
         title: 'Сессия истекла',
-        description: 'Войдите заново, чтобы продолжить работу с проектами',
+        description: 'Войдите заново, чтобы продолжить работу с чатами',
       })
       void navigate(`/login?reason=expired&from=${encodeURIComponent(location.pathname)}`, {
         replace: true,

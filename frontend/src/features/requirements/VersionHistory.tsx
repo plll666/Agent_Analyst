@@ -2,6 +2,7 @@ import { useRef } from 'react'
 import { useGSAP } from '@gsap/react'
 import gsap from 'gsap'
 
+import { Button } from '../../components/Button'
 import { Badge } from '../../components/Badge'
 import { cn } from '../../lib/cn'
 import { formatDateTime } from '../../lib/format'
@@ -9,12 +10,22 @@ import { ANIMATION, MOTION_MEDIA } from '../../lib/motion'
 import type { Requirement } from '../../types/api'
 
 export interface VersionHistoryProps {
+  hasMore?: boolean | undefined
+  loadingMore?: boolean | undefined
+  onLoadMore?: (() => void) | undefined
   versions: Requirement[]
   selectedId: string | null
   onSelect: (version: Requirement) => void
 }
 
-export function VersionHistory({ versions, selectedId, onSelect }: VersionHistoryProps) {
+export function VersionHistory({
+  versions,
+  selectedId,
+  onSelect,
+  hasMore,
+  loadingMore,
+  onLoadMore,
+}: VersionHistoryProps) {
   const rootRef = useRef<HTMLUListElement>(null)
 
   useGSAP(
@@ -43,7 +54,7 @@ export function VersionHistory({ versions, selectedId, onSelect }: VersionHistor
         })
       })
     },
-    { dependencies: [versions.length] },
+    { scope: rootRef, dependencies: [versions.length], revertOnUpdate: true },
   )
 
   return (
@@ -83,6 +94,9 @@ export function VersionHistory({ versions, selectedId, onSelect }: VersionHistor
                   ) : null}
                 </span>
                 <span className="text-xs text-subtle">{formatDateTime(version.created_at)}</span>
+                {version.origin === 'FIX_ACCEPTED' && (
+                  <span className="text-xs text-bone">Принятая правка агента</span>
+                )}
                 {version.created_by ? (
                   <span className="text-xs text-subtle">
                     {version.created_by.display_name ?? version.created_by.id.slice(0, 8)}
@@ -94,6 +108,17 @@ export function VersionHistory({ versions, selectedId, onSelect }: VersionHistor
           )
         })}
       </ul>
+      {hasMore && (
+        <Button
+          className="m-3"
+          variant="secondary"
+          size="sm"
+          loading={loadingMore ?? false}
+          onClick={onLoadMore}
+        >
+          Ещё версии
+        </Button>
+      )}
     </section>
   )
 }

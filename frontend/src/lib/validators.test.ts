@@ -42,12 +42,12 @@ describe('validatePassword', () => {
 })
 
 describe('validateProjectName', () => {
-  it('принимает название проекта', () => {
+  it('принимает название чата', () => {
     expect(validateProjectName('Модуль заявок')).toBeNull()
   })
 
   it('отклоняет пустое название', () => {
-    expect(validateProjectName('  ')).toBe('Укажите название проекта')
+    expect(validateProjectName('  ')).toBe('Укажите название чата')
   })
 
   it('ограничивает длину названия', () => {

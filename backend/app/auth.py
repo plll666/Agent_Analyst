@@ -1,4 +1,5 @@
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
@@ -7,13 +8,13 @@ from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError
 from fastapi import Cookie, Depends, Response
 from jwt import InvalidTokenError
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
-from app.database.models import User
+from app.database.models import AuthSession, User
 from app.db import get_session
 from app.errors import UNAUTHENTICATED, ApiError
-from app.repositories import users
 
 SESSION_COOKIE = "session"
 MIN_PASSWORD_LENGTH = 8
@@ -38,39 +39,68 @@ def verify_password(password: str, password_hash: str) -> bool:
         return False
 
 
-def create_access_token(user_id: uuid.UUID) -> str:
-    """JWT HS256 с ``sub`` и ``exp``."""
-    settings = get_settings()
-    now = datetime.now(UTC)
-    payload = {
-        "sub": str(user_id),
-        "iat": now,
-        "exp": now + timedelta(minutes=settings.access_token_ttl_minutes),
-    }
-    return jwt.encode(payload, settings.secret_key, algorithm="HS256")
+@dataclass(frozen=True, slots=True)
+class SessionIdentity:
+    user_id: uuid.UUID
+    session_id: uuid.UUID
 
 
-def read_access_token(token: str) -> uuid.UUID | None:
-    """Разобрать токен. ``None`` вместо исключения: клиенту не полезно знать причину."""
+def create_access_token(user_id: uuid.UUID, session_id: uuid.UUID, expires_at: datetime) -> str:
+    """Sign the identity of a persisted session using the established JWT implementation."""
+    return jwt.encode(
+        {"sub": str(user_id), "sid": str(session_id), "iat": datetime.now(UTC), "exp": expires_at},
+        get_settings().secret_key,
+        algorithm="HS256",
+    )
+
+
+def read_access_token(token: str) -> SessionIdentity | None:
+    """Validate claims; legacy tokens without a persisted session are no longer accepted."""
     try:
-        payload = jwt.decode(token, get_settings().secret_key, algorithms=["HS256"])
-        return uuid.UUID(payload["sub"])
-    except (InvalidTokenError, KeyError, ValueError):
+        payload = jwt.decode(
+            token,
+            get_settings().secret_key,
+            algorithms=["HS256"],
+            options={"require": ["sub", "sid", "exp"]},
+        )
+        return SessionIdentity(uuid.UUID(payload["sub"]), uuid.UUID(payload["sid"]))
+    except (InvalidTokenError, KeyError, ValueError, TypeError, AttributeError):
         return None
 
 
-def set_session_cookie(response: Response, user_id: uuid.UUID) -> None:
-    """Выдать cookie ``session``: HttpOnly, SameSite=Lax, Path=/, Secure в проде."""
+async def set_session_cookie(
+    response: Response, user_id: uuid.UUID, session: AsyncSession
+) -> None:
+    """Persist a separate login session before returning its HttpOnly cookie."""
     settings = get_settings()
+    now = datetime.now(UTC)
+    expires = now + timedelta(minutes=settings.access_token_ttl_minutes)
+    await session.execute(
+        delete(AuthSession).where(AuthSession.user_id == user_id, AuthSession.expires_at <= now)
+    )
+    record = AuthSession(id=uuid.uuid4(), user_id=user_id, expires_at=expires)
+    session.add(record)
+    await session.flush()
     response.set_cookie(
         key=SESSION_COOKIE,
-        value=create_access_token(user_id),
+        value=create_access_token(user_id, record.id, expires),
         httponly=True,
         samesite="lax",
         path="/",
         secure=settings.cookie_secure,
         max_age=settings.access_token_ttl_minutes * 60,
     )
+
+
+async def revoke_session(session: AsyncSession, token: str | None) -> None:
+    """Revoke only the presented session; missing and expired cookies are harmless."""
+    identity = read_access_token(token) if token else None
+    if identity is not None:
+        await session.execute(
+            delete(AuthSession).where(
+                AuthSession.id == identity.session_id, AuthSession.user_id == identity.user_id
+            )
+        )
 
 
 def clear_session_cookie(response: Response) -> None:
@@ -91,10 +121,20 @@ async def get_current_user(
     """Текущий пользователь по cookie. Без валидного токена — 401."""
     if session_token is None:
         raise ApiError(401, UNAUTHENTICATED, "Требуется вход")
-    user_id = read_access_token(session_token)
-    if user_id is None:
+    identity = read_access_token(session_token)
+    if identity is None:
         raise ApiError(401, UNAUTHENTICATED, "Сессия истекла или повреждена")
-    user = await users.get_by_id(session, user_id)
-    if user is None or not user.is_active:
+    user = await session.scalar(
+        select(User)
+        .join(AuthSession, AuthSession.user_id == User.id)
+        .where(
+            User.id == identity.user_id,
+            User.is_active.is_(True),
+            AuthSession.id == identity.session_id,
+            AuthSession.expires_at > datetime.now(UTC),
+        )
+        .execution_options(populate_existing=True)
+    )
+    if user is None:
         raise ApiError(401, UNAUTHENTICATED, "Сессия истекла или повреждена")
     return user

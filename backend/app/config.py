@@ -1,6 +1,6 @@
 from functools import lru_cache
 
-from pydantic import model_validator
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -16,11 +16,13 @@ class Settings(BaseSettings):
     secret_key: str = "dev-secret-key-change-me-32-bytes"
     access_token_ttl_minutes: int = 60
     cookie_secure: bool = False
+    deployment_env: str = "development"
 
     # Лимиты импорта требований (контракт спринта 3, раздел 2.1): фронт читает
     # их из GET .../requirement-imports/capabilities, поэтому значения здесь —
     # единственный источник истины.
-    import_max_file_bytes: int = 10 * 1024 * 1024  # 10 MiB
+    import_max_file_bytes: int = Field(default=10 * 1024 * 1024, gt=0)
+    import_multipart_overhead_bytes: int = Field(default=64 * 1024, gt=0)
     import_max_text_chars: int = 200_000
     import_txt_encoding: str = "utf-8"
     # Распакованный объём DOCX и число записей архива: защита от «zip-бомбы»
@@ -67,6 +69,13 @@ class Settings(BaseSettings):
         ):
             raise ValueError("Worker lease must exceed twice its positive heartbeat interval")
         return self
+
+    def verify_deployment(self) -> None:
+        """Refuse a service start with a missing signing key or insecure production cookies."""
+        if len(self.secret_key) < 32 or self.secret_key.startswith("dev-secret-key"):
+            raise ValueError("Set a random SECRET_KEY of at least 32 characters")
+        if self.deployment_env == "production" and not self.cookie_secure:
+            raise ValueError("Production requires COOKIE_SECURE=true and HTTPS")
 
 
 @lru_cache

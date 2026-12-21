@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { API_BASE_URL } from '../../lib/apiClient'
 import { queryKeys } from '../../lib/queryKeys'
-import type { AnalysisEvent, AnalysisStage, Verification } from '../../types/api'
+import type { AnalysisEventPage, AnalysisEvent, AnalysisStage, Verification } from '../../types/api'
 import { fetchAnalysisEvents } from './analysisApi'
 
 const isRunning = (verification: Verification): boolean =>
@@ -55,7 +55,21 @@ export function useAnalysisEvents(projectId: string, verification: Verification 
 
   const savedQuery = useQuery({
     queryKey: queryKeys.analysisEvents(projectId, verificationId),
-    queryFn: () => fetchAnalysisEvents(projectId, verificationId),
+    queryFn: async ({ signal }) => {
+      const previous = queryClient.getQueryData<AnalysisEventPage>(
+        queryKeys.analysisEvents(projectId, verificationId),
+      )
+      const items = [...(previous?.items ?? [])]
+      let cursor = previous?.next_after_seq ?? 0
+      while (true) {
+        const page = await fetchAnalysisEvents(projectId, verificationId, cursor, signal)
+        items.push(...page.items)
+        if (page.has_more && page.next_after_seq <= cursor)
+          throw new Error('История событий не продвигается')
+        cursor = page.next_after_seq
+        if (!page.has_more) return { items, next_after_seq: cursor, has_more: false }
+      }
+    },
     enabled: projectId !== '' && verificationId !== '',
     refetchInterval: active ? 3000 : false,
     retry: false,

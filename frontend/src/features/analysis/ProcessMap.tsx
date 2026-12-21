@@ -1,12 +1,23 @@
-import { useEffect, useRef, useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { Button } from '../../components/Button'
 import { apiRequest } from '../../lib/apiClient'
 import { cn } from '../../lib/cn'
 import { decodeCollection, DecodeError } from '../../lib/decode'
 import { toUserMessage } from '../../lib/errors'
-import type { ModelState } from '../../types/api'
+import { queryKeys } from '../../lib/queryKeys'
+import { ProcessGraphCanvas } from './ProcessGraphCanvas'
+import { ProcessNodeDetails } from './ProcessNodeDetails'
+import { layoutProcessGraph } from './processGraphLayout'
+import type { ProcessGraph, TraceGraph, TraceStep } from './processGraphTypes'
+import { pathsToOutcome } from './processGraphPaths'
+import { presentProcessGraph } from './processGraphPresentation'
+import { DEFAULT_GRAPH_VIEW, useGraphPreferences } from './useGraphPreferences'
+import type { GraphRoute } from './processGraphPaths'
+import type { GraphViewPreferences } from './useGraphPreferences'
+
+const EMPTY_STEPS: TraceStep[] = []
 
 interface PropertyChoice {
   id: string
@@ -14,37 +25,6 @@ interface PropertyChoice {
   model_version_id: string
   build_index: number
   result: { counterexample: unknown }
-}
-
-interface GraphNode {
-  id: string
-  state: ModelState
-  is_initial: boolean
-}
-interface GraphEdge {
-  id: string
-  source: string
-  target: string
-  transition_name: string
-  description: string | null
-  source_reference: string | null
-}
-interface TraceStep {
-  number: number
-  node_id: string
-  edge_id: string | null
-  changed_variables: string[]
-}
-interface ProcessGraph {
-  nodes: GraphNode[]
-  edges: GraphEdge[]
-  truncated?: boolean
-  truncation_reason?: string | null
-}
-interface TraceGraph {
-  nodes: GraphNode[]
-  edges: GraphEdge[]
-  trace_steps: TraceStep[]
 }
 
 const decodeGraph = (value: unknown): ProcessGraph => {
@@ -81,24 +61,33 @@ const decodeTrace = (value: unknown): TraceGraph => {
   }
 }
 
-const position = (index: number, total: number) => {
-  const columns = Math.min(6, Math.max(1, Math.ceil(Math.sqrt(total))))
-  return { x: 84 + (index % columns) * 150, y: 66 + Math.floor(index / columns) * 128 }
-}
-
-export function ProcessMap({
-  projectId,
-  modelId,
-  verificationId,
-  propertyResultsEnabled,
-}: {
+interface ProcessMapProps {
   projectId: string
   modelId: string
   verificationId: string
   propertyResultsEnabled: boolean
-}) {
-  const [mode, setMode] = useState<'trace' | 'full'>('trace')
-  const [selectedPropertyId, setSelectedPropertyId] = useState<string | null>(null)
+}
+
+export function ProcessMap(props: ProcessMapProps) {
+  const client = useQueryClient()
+  const userId = client.getQueryData<{ id: string } | null>(queryKeys.session)?.id ?? 'local'
+  const storageKey = `process-map:v1:${userId}:${props.projectId}:${props.verificationId}`
+  return <ProcessMapWorkspace key={storageKey} {...props} storageKey={storageKey} />
+}
+
+function ProcessMapWorkspace({
+  projectId,
+  modelId,
+  verificationId,
+  propertyResultsEnabled,
+  storageKey,
+}: ProcessMapProps & { storageKey: string }) {
+  const { preferences, updateMeta, updateView } = useGraphPreferences(storageKey)
+  const mode = preferences.mode
+  const setMode = (mode: 'trace' | 'full') => updateMeta({ mode })
+  const selectedPropertyId = preferences.propertyId
+  const setSelectedPropertyId = (propertyId: string) => updateMeta({ propertyId })
+  const viewport = useRef<HTMLDivElement>(null)
   const drag = useRef<{ x: number; y: number; left: number; top: number } | null>(null)
   const properties = useQuery({
     queryKey: ['property-results', verificationId],
@@ -123,48 +112,146 @@ export function ProcessMap({
     properties.data?.[0]
   const selectedModelId = selectedProperty?.model_version_id ?? modelId
   const selectedResultId = selectedProperty?.id
-  const reset = () => {
-    setStep(0)
-    setPlaying(false)
-    setSelectedNodeId(null)
-    setSelectedEdgeId(null)
-  }
-  const [step, setStep] = useState(0)
+  const viewKey = JSON.stringify([selectedModelId, selectedResultId ?? null, mode])
+  const view = preferences.views[viewKey] ?? DEFAULT_GRAPH_VIEW
+  const patchView = (
+    patch:
+      | Partial<GraphViewPreferences>
+      | ((current: GraphViewPreferences) => Partial<GraphViewPreferences>),
+  ) => updateView(viewKey, patch)
   const [playing, setPlaying] = useState(false)
-  const [scale, setScale] = useState(1)
-  const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null)
-  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null)
+  const restored = useRef<{ key: string; element: HTMLDivElement } | null>(null)
+  const setStep = useCallback(
+    (next: number | ((step: number) => number)) =>
+      updateView(viewKey, (current) => ({
+        step: typeof next === 'function' ? next(current.step) : next,
+      })),
+    [updateView, viewKey],
+  )
+  const setSelectedNodeId = (nodeId: string | null) => patchView({ nodeId })
+  const setSelectedEdgeId = (edgeId: string | null) => patchView({ edgeId })
+  const reset = () => {
+    setPlaying(false)
+    patchView({
+      step: 0,
+      nodeId: null,
+      edgeId: null,
+      pathIndex: 0,
+      focusPath: true,
+      pathOnly: false,
+      pathTargetId: null,
+    })
+  }
   const trace = useQuery({
-    queryKey: ['trace-graph', projectId, verificationId, selectedResultId],
+    queryKey: ['trace-graph', 3, projectId, verificationId, selectedResultId],
     queryFn: () =>
       apiRequest(
         `/projects/${projectId}/verifications/${verificationId}/counterexample-graph${selectedResultId ? `?property_result_id=${encodeURIComponent(selectedResultId)}` : ''}`,
         decodeTrace,
       ),
-    enabled: !propertyResultsEnabled || properties.isSuccess,
+    enabled: mode === 'trace' && (!propertyResultsEnabled || properties.isSuccess),
     retry: false,
   })
   const full = useQuery({
-    queryKey: ['process-graph', projectId, selectedModelId],
+    queryKey: ['process-graph', 3, projectId, selectedModelId],
     queryFn: () =>
       apiRequest(
         `/projects/${projectId}/models/${selectedModelId}/process-graph?max_nodes=200&max_edges=500`,
         decodeGraph,
       ),
-    enabled: mode === 'full',
+    enabled: mode === 'full' && (!propertyResultsEnabled || properties.isSuccess),
     retry: false,
   })
-  const graph = mode === 'trace' ? trace.data : full.data
-  const steps = trace.data?.trace_steps ?? []
-  const active = steps[Math.min(step, steps.length - 1)]
+  const graphQuery = mode === 'trace' ? trace : full
+  const metadataError = propertyResultsEnabled && properties.isError
+  const graph = graphQuery.data
+  const steps = trace.data?.trace_steps ?? EMPTY_STEPS
+  const step = Math.min(view.step, Math.max(0, steps.length - 1))
+  const selectedNodeId = graph?.nodes.some((node) => node.id === view.nodeId) ? view.nodeId : null
+  const selectedEdgeId = graph?.edges.some((edge) => edge.id === view.edgeId) ? view.edgeId : null
+  const active = mode === 'trace' ? steps[Math.min(step, steps.length - 1)] : undefined
+  const incoming = graph?.edges.filter((edge) => edge.target === selectedNodeId) ?? []
   const selectedEdge =
     graph?.edges.find((edge) => edge.id === selectedEdgeId) ??
-    graph?.edges.find((edge) => edge.id === active?.edge_id) ??
+    (selectedNodeId
+      ? incoming.length === 1
+        ? incoming[0]
+        : null
+      : graph?.edges.find((edge) => edge.id === active?.edge_id)) ??
     null
   const activeNode =
     graph?.nodes.find((node) => node.id === selectedNodeId) ??
-    trace.data?.nodes.find((node) => node.id === active?.node_id) ??
+    graph?.nodes.find((node) => node.id === active?.node_id) ??
     null
+
+  const outcomeNode = view.pathOnly
+    ? (graph?.nodes.find((node) => node.id === view.pathTargetId && node.is_terminal) ?? activeNode)
+    : activeNode
+  const routes = useMemo(() => {
+    if (!graph || !outcomeNode?.is_terminal) return { paths: [], hasMore: false }
+    if (mode === 'trace') {
+      const end = steps.findIndex((item) => item.node_id === outcomeNode.id)
+      if (end < 0) return { paths: [], hasMore: false }
+      const prefix = steps.slice(0, end + 1)
+      const path: GraphRoute = {
+        nodeIds: prefix.map((item) => item.node_id),
+        edgeIds: prefix.flatMap((item) => (item.edge_id ? [item.edge_id] : [])),
+      }
+      return { paths: [path], hasMore: false }
+    }
+    return pathsToOutcome(graph, outcomeNode.id)
+  }, [graph, outcomeNode, mode, steps])
+  const pathIndex = Math.min(view.pathIndex, Math.max(0, routes.paths.length - 1))
+  const route = routes.paths[pathIndex]
+  const pathOnly = view.pathOnly && Boolean(route)
+  const displayGraph = useMemo(
+    () =>
+      graph
+        ? presentProcessGraph(graph, {
+            compact: mode === 'full' && view.compact,
+            expanded: view.expandedChains,
+            path: pathOnly ? route : undefined,
+          })
+        : undefined,
+    [graph, mode, view.compact, view.expandedChains, pathOnly, route],
+  )
+  const focusedPath = useMemo(() => {
+    if ((!view.focusPath && !pathOnly) || !route || !displayGraph) return undefined
+    const ids = new Set(route.nodeIds)
+    return {
+      nodeIds: displayGraph.nodes
+        .filter(
+          (node) =>
+            ids.has(node.original_id ?? node.id) ||
+            node.collapsed?.node_ids.some((id) => ids.has(id)),
+        )
+        .map((node) => node.id),
+      edgeIds: displayGraph.edges
+        .filter((edge) => route.edgeIds.includes(edge.original_id ?? edge.id))
+        .map((edge) => edge.id),
+    }
+  }, [view.focusPath, pathOnly, route, displayGraph])
+  const cameraKey = pathOnly
+    ? JSON.stringify([viewKey, 'path', outcomeNode?.id, pathIndex])
+    : view.compact && view.expandedChains.length > 0
+      ? JSON.stringify([viewKey, 'expanded', view.expandedChains])
+      : !view.compact
+        ? JSON.stringify([viewKey, 'unfolded'])
+        : viewKey
+  const camera = preferences.views[cameraKey] ?? DEFAULT_GRAPH_VIEW
+  const scale = camera.scale ?? 1
+  const setScale = (next: number | ((scale: number) => number)) =>
+    updateView(cameraKey, (current) => ({
+      scale: typeof next === 'function' ? next(current.scale ?? 1) : next,
+    }))
+
+  const layout = useQuery({
+    queryKey: ['process-layout', 3, displayGraph],
+    queryFn: ({ signal }) => layoutProcessGraph(displayGraph!, signal),
+    enabled: Boolean(displayGraph?.nodes.length),
+    staleTime: Infinity,
+    retry: false,
+  })
 
   useEffect(() => {
     if (
@@ -178,14 +265,57 @@ export function ProcessMap({
       1100,
     )
     return () => window.clearInterval(timer)
-  }, [playing, steps.length])
+  }, [playing, steps.length, setStep])
 
-  const rows = Math.ceil(
-    (graph?.nodes.length ?? 0) /
-      Math.min(6, Math.max(1, Math.ceil(Math.sqrt(graph?.nodes.length ?? 1)))),
-  )
-  const width = Math.min(6, Math.max(1, Math.ceil(Math.sqrt(graph?.nodes.length ?? 1)))) * 150 + 20
-  const height = Math.max(200, rows * 128 + 30)
+  const fit = () => {
+    const available = viewport.current?.clientWidth ?? 0
+    if (layout.data && available > 0) {
+      setScale(
+        Math.min(
+          1,
+          Math.max(0.2, Math.min((available - 24) / layout.data.width, 500 / layout.data.height)),
+        ),
+      )
+    }
+  }
+
+  useLayoutEffect(() => {
+    const element = viewport.current
+    if (
+      !layout.data ||
+      !element ||
+      (restored.current?.key === cameraKey && restored.current.element === element)
+    )
+      return
+    if (camera.scale === null) {
+      const available = element.clientWidth
+      const scale =
+        available > 0
+          ? Math.min(
+              1,
+              Math.max(
+                0.2,
+                pathOnly
+                  ? Math.max(0.8, (available - 24) / layout.data.width)
+                  : Math.min((available - 24) / layout.data.width, 500 / layout.data.height),
+              ),
+            )
+          : 1
+      updateView(cameraKey, { scale })
+      return
+    }
+    element.scrollLeft = camera.scrollLeft
+    element.scrollTop = camera.scrollTop
+    restored.current = { key: cameraKey, element }
+  }, [
+    layout.data,
+    cameraKey,
+    camera.scale,
+    camera.scrollLeft,
+    camera.scrollTop,
+    pathOnly,
+    updateView,
+  ])
 
   return (
     <section className="rounded-card border border-line bg-raised/20 p-5">
@@ -198,14 +328,20 @@ export function ProcessMap({
           <Button
             size="sm"
             variant={mode === 'trace' ? 'primary' : 'secondary'}
-            onClick={() => setMode('trace')}
+            onClick={() => {
+              setPlaying(false)
+              setMode('trace')
+            }}
           >
             Трасса
           </Button>
           <Button
             size="sm"
             variant={mode === 'full' ? 'primary' : 'secondary'}
-            onClick={() => setMode('full')}
+            onClick={() => {
+              setPlaying(false)
+              setMode('full')
+            }}
           >
             Вся карта
           </Button>
@@ -219,8 +355,8 @@ export function ProcessMap({
             className="rounded-field border border-line bg-surface px-3 py-2 text-fg"
             value={selectedResultId ?? ''}
             onChange={(event) => {
+              setPlaying(false)
               setSelectedPropertyId(event.target.value)
-              reset()
             }}
           >
             {properties.data.map((item) => (
@@ -237,23 +373,50 @@ export function ProcessMap({
           результат формальной проверки.
         </p>
       )}
-      {(mode === 'trace' ? trace : full).isPending ? (
+      {graphQuery.isPending && !metadataError ? (
         <p className="mt-5 text-sm text-subtle">Строим карту…</p>
-      ) : (mode === 'trace' ? trace : full).isError ? (
+      ) : metadataError || graphQuery.isError ? (
         <div className="mt-5 flex items-center gap-3">
           <p className="text-sm text-danger">
-            {toUserMessage((mode === 'trace' ? trace : full).error)}
+            {toUserMessage(metadataError ? properties.error : graphQuery.error)}
           </p>
           <Button
             size="sm"
             variant="secondary"
-            onClick={() => void (mode === 'trace' ? trace.refetch() : full.refetch())}
+            onClick={() => void (metadataError ? properties.refetch() : graphQuery.refetch())}
           >
             Повторить
           </Button>
         </div>
       ) : !graph?.nodes.length ? (
-        <p className="mt-5 text-sm text-subtle">Для этого результата нет карты состояний.</p>
+        <div className="mt-5 flex flex-wrap items-center gap-3">
+          <p className="text-sm text-subtle">
+            {mode === 'trace'
+              ? 'Для этого результата нет трассы контрпримера.'
+              : 'Для этого результата нет карты состояний.'}
+          </p>
+          {mode === 'trace' && (
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => {
+                setPlaying(false)
+                setMode('full')
+              }}
+            >
+              Показать всю карту
+            </Button>
+          )}
+        </div>
+      ) : layout.isPending ? (
+        <p className="mt-5 text-sm text-subtle">Размещаем ветви и переходы…</p>
+      ) : layout.isError || !layout.data ? (
+        <div className="mt-5 flex items-center gap-3">
+          <p className="text-sm text-danger">Не удалось разместить карту процесса.</p>
+          <Button size="sm" variant="secondary" onClick={() => void layout.refetch()}>
+            Повторить
+          </Button>
+        </div>
       ) : (
         <>
           <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
@@ -261,7 +424,7 @@ export function ProcessMap({
               <Button
                 size="sm"
                 variant="subtle"
-                onClick={() => setScale((value) => Math.max(0.5, value - 0.2))}
+                onClick={() => setScale((value) => Math.max(0.2, value - 0.2))}
                 aria-label="Уменьшить карту"
               >
                 −
@@ -277,13 +440,37 @@ export function ProcessMap({
               >
                 +
               </Button>
+              <Button size="sm" variant="subtle" onClick={fit}>
+                Уместить
+              </Button>
+              {mode === 'full' && !pathOnly && (
+                <Button
+                  size="sm"
+                  variant="subtle"
+                  onClick={() =>
+                    patchView({
+                      compact: !view.compact || view.expandedChains.length > 0,
+                      expandedChains: [],
+                    })
+                  }
+                >
+                  {view.compact && view.expandedChains.length === 0
+                    ? 'Развернуть цепочки'
+                    : 'Свернуть цепочки'}
+                </Button>
+              )}
             </div>
-            {steps.length > 0 && (
+            {mode === 'trace' && steps.length > 0 && (
               <div className="flex items-center gap-2">
                 <Button
                   size="sm"
                   variant="subtle"
-                  onClick={() => setStep(Math.max(0, step - 1))}
+                  onClick={() => {
+                    setPlaying(false)
+                    setSelectedNodeId(null)
+                    setSelectedEdgeId(null)
+                    setStep(Math.max(0, step - 1))
+                  }}
                   disabled={step === 0}
                 >
                   Назад
@@ -294,7 +481,12 @@ export function ProcessMap({
                 <Button
                   size="sm"
                   variant="subtle"
-                  onClick={() => setStep(Math.min(steps.length - 1, step + 1))}
+                  onClick={() => {
+                    setPlaying(false)
+                    setSelectedNodeId(null)
+                    setSelectedEdgeId(null)
+                    setStep(Math.min(steps.length - 1, step + 1))
+                  }}
                   disabled={step === steps.length - 1}
                 >
                   Вперёд
@@ -302,7 +494,11 @@ export function ProcessMap({
                 <Button
                   size="sm"
                   variant="secondary"
-                  onClick={() => setPlaying((value) => !value)}
+                  onClick={() => {
+                    setSelectedNodeId(null)
+                    setSelectedEdgeId(null)
+                    setPlaying((value) => !value)
+                  }}
                   disabled={window.matchMedia('(prefers-reduced-motion: reduce)').matches}
                 >
                   {playing ? 'Пауза' : 'Пуск'}
@@ -313,7 +509,76 @@ export function ProcessMap({
               </div>
             )}
           </div>
+          {outcomeNode?.is_terminal && (
+            <div className="mt-3 flex flex-wrap items-center gap-3 rounded-field border border-bone/25 bg-bone-soft/10 px-4 py-3">
+              <p className="text-xs text-muted">
+                {routes.paths.length === 0
+                  ? 'Путь к исходу отсутствует в показанном фрагменте.'
+                  : mode === 'trace'
+                    ? 'Путь из сохранённой трассы'
+                    : 'Кратчайший путь к исходу на этой карте'}
+              </p>
+              {routes.paths.length > 1 && (
+                <label className="flex items-center gap-2 text-xs text-muted">
+                  <span>Маршрут</span>
+                  <select
+                    aria-label="Путь к исходу"
+                    className="rounded-field border border-line bg-surface px-2 py-1.5 text-fg"
+                    value={pathIndex}
+                    onChange={(event) =>
+                      patchView({ pathIndex: Number(event.target.value), focusPath: true })
+                    }
+                  >
+                    {routes.paths.map((path, index) => (
+                      <option key={index} value={index}>
+                        Путь {index + 1} из {routes.paths.length}
+                        {routes.hasMore ? '+' : ''} · {path.edgeIds.length} переходов
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+              {routes.paths.length > 0 && (
+                <Button
+                  size="sm"
+                  variant={pathOnly ? 'secondary' : 'primary'}
+                  onClick={() => {
+                    setPlaying(false)
+                    patchView({ pathOnly: !pathOnly, pathTargetId: outcomeNode.id })
+                  }}
+                >
+                  {pathOnly ? 'Вернуться к карте' : 'Показать путь отдельно'}
+                </Button>
+              )}
+              {routes.paths.length > 0 && !pathOnly && (
+                <Button
+                  size="sm"
+                  variant="subtle"
+                  onClick={() => patchView({ focusPath: !view.focusPath })}
+                >
+                  {view.focusPath ? 'Убрать подсветку' : 'Подсветить путь'}
+                </Button>
+              )}
+            </div>
+          )}
           <div
+            key={cameraKey}
+            ref={viewport}
+            onScroll={(event) => {
+              if (
+                restored.current?.key !== cameraKey ||
+                restored.current.element !== event.currentTarget
+              )
+                return
+              updateView(
+                cameraKey,
+                {
+                  scrollLeft: event.currentTarget.scrollLeft,
+                  scrollTop: event.currentTarget.scrollTop,
+                },
+                false,
+              )
+            }}
             className="mt-3 max-h-[34rem] touch-none overflow-auto rounded-field border border-line bg-[#10151c]"
             onPointerDown={(event) => {
               if ((event.target as Element).closest('[data-graph-interactive]')) return
@@ -341,147 +606,75 @@ export function ProcessMap({
             }}
             aria-label="Граф состояний"
           >
-            <svg
-              width={width * scale}
-              height={height * scale}
-              viewBox={`0 0 ${width} ${height}`}
-              role="img"
-              aria-label="Состояния и переходы процесса"
-            >
-              <defs>
-                <marker
-                  id="process-arrow"
-                  markerWidth="8"
-                  markerHeight="8"
-                  refX="6"
-                  refY="4"
-                  orient="auto"
-                >
-                  <path d="M0 0 L8 4 L0 8" fill="#718394" />
-                </marker>
-              </defs>
-              {graph.edges.map((edge) => {
-                const fromIndex = graph.nodes.findIndex((node) => node.id === edge.source)
-                const toIndex = graph.nodes.findIndex((node) => node.id === edge.target)
-                if (fromIndex < 0 || toIndex < 0) return null
-                const from = position(fromIndex, graph.nodes.length)
-                const to = position(toIndex, graph.nodes.length)
-                const activeEdge = edge.id === active?.edge_id
-                const stroke = activeEdge ? '#e9bf89' : '#718394'
-                const distance = Math.hypot(to.x - from.x, to.y - from.y) || 1
-                const dx = (to.x - from.x) / distance
-                const dy = (to.y - from.y) / distance
-                return (
-                  <g
-                    key={edge.id}
-                    data-graph-interactive
-                    onClick={() => setSelectedEdgeId(edge.id)}
-                    className="cursor-pointer"
-                  >
-                    {edge.source === edge.target ? (
-                      <path
-                        className="transition-colors duration-300 motion-reduce:transition-none"
-                        d={`M ${from.x - 20} ${from.y - 20} C ${from.x - 70} ${from.y - 80}, ${from.x + 70} ${from.y - 80}, ${from.x + 20} ${from.y - 20}`}
-                        fill="none"
-                        stroke={stroke}
-                        strokeWidth={activeEdge ? 3 : 1.5}
-                        markerEnd="url(#process-arrow)"
-                      />
-                    ) : (
-                      <line
-                        className="transition-colors duration-300 motion-reduce:transition-none"
-                        x1={from.x + dx * 30}
-                        y1={from.y + dy * 30}
-                        x2={to.x - dx * 34}
-                        y2={to.y - dy * 34}
-                        stroke={stroke}
-                        strokeWidth={activeEdge ? 3 : 1.5}
-                        markerEnd="url(#process-arrow)"
-                      />
-                    )}
-                    <line
-                      x1={from.x}
-                      y1={from.y}
-                      x2={to.x}
-                      y2={to.y}
-                      stroke="transparent"
-                      strokeWidth="18"
-                    />
-                  </g>
-                )
-              })}
-              {graph.nodes.map((node, index) => {
-                const pos = position(index, graph.nodes.length)
-                const activeNode = node.id === (selectedNodeId ?? active?.node_id)
-                return (
-                  <g
-                    key={node.id}
-                    data-graph-interactive
-                    className="cursor-pointer"
-                    onClick={() => setSelectedNodeId(node.id)}
-                  >
-                    <circle
-                      className="transition-colors duration-300 motion-reduce:transition-none"
-                      cx={pos.x}
-                      cy={pos.y}
-                      r="29"
-                      fill={activeNode ? '#e9bf89' : '#23303d'}
-                      stroke={node.is_initial ? '#9cc9a1' : '#718394'}
-                      strokeWidth={activeNode ? 3 : 1.5}
-                    />
-                    <text
-                      x={pos.x}
-                      y={pos.y + 4}
-                      textAnchor="middle"
-                      fill={activeNode ? '#10151c' : '#d9e2e9'}
-                      fontSize="12"
-                    >
-                      S{index + 1}
-                    </text>
-                  </g>
-                )
-              })}
-            </svg>
+            <ProcessGraphCanvas
+              graph={displayGraph!}
+              layout={layout.data}
+              scale={scale}
+              activeNodeId={
+                displayGraph?.nodes.find(
+                  (node) =>
+                    (node.step_number && !selectedNodeId
+                      ? node.step_number === step + 1
+                      : (node.original_id ?? node.id) === (selectedNodeId ?? active?.node_id)) ||
+                    node.collapsed?.node_ids.includes(selectedNodeId ?? active?.node_id ?? ''),
+                )?.id
+              }
+              activeEdgeId={
+                displayGraph?.edges.find(
+                  (edge) => (edge.original_id ?? edge.id) === active?.edge_id,
+                )?.id
+              }
+              selectedEdgeId={
+                displayGraph?.edges.find((edge) => (edge.original_id ?? edge.id) === selectedEdgeId)
+                  ?.id ?? null
+              }
+              focusedPath={focusedPath}
+              traceEndId={mode === 'trace' ? steps.at(-1)?.node_id : undefined}
+              onNodeSelect={(node) => {
+                setPlaying(false)
+                if (node.collapsed) {
+                  patchView({
+                    expandedChains: [...view.expandedChains, node.id],
+                    nodeId: node.collapsed.node_ids[0] ?? null,
+                    edgeId: null,
+                  })
+                } else {
+                  if (pathOnly && mode === 'trace' && node.step_number)
+                    setStep(node.step_number - 1)
+                  patchView({
+                    nodeId: pathOnly && mode === 'trace' ? null : (node.original_id ?? node.id),
+                    edgeId: null,
+                    ...(pathOnly ? {} : { pathIndex: 0 }),
+                    focusPath: true,
+                  })
+                }
+              }}
+              onEdgeSelect={(edge) => {
+                setPlaying(false)
+                const originalId = edge.original_id ?? edge.id
+                const target = displayGraph?.nodes.find((node) => node.id === edge.target)
+                if (pathOnly && mode === 'trace' && target?.step_number)
+                  setStep(target.step_number - 1)
+                patchView({
+                  edgeId: originalId,
+                  nodeId:
+                    pathOnly && mode === 'trace'
+                      ? null
+                      : (graph.edges.find((item) => item.id === originalId)?.target ?? null),
+                  ...(pathOnly ? {} : { pathIndex: 0 }),
+                  focusPath: true,
+                })
+              }}
+            />
           </div>
-          <div className="mt-4 grid gap-3 @lg:grid-cols-2">
-            <div className="rounded-field border border-line bg-surface px-4 py-3">
-              <p className="eyebrow">Шаг {active?.number ?? '—'} · значения</p>
-              {activeNode ? (
-                <dl className="mt-2 space-y-1">
-                  {Object.entries(activeNode.state).map(([name, value]) => (
-                    <div key={name} className="flex justify-between gap-3 text-xs">
-                      <dt
-                        className={cn(
-                          'font-mono',
-                          active?.changed_variables.includes(name) ? 'text-bone' : 'text-subtle',
-                        )}
-                      >
-                        {name}
-                      </dt>
-                      <dd className="font-mono text-fg">{String(value)}</dd>
-                    </div>
-                  ))}
-                </dl>
-              ) : (
-                <p className="mt-2 text-xs text-subtle">Выберите шаг трассы</p>
-              )}
-            </div>
-            <div className="rounded-field border border-line bg-surface px-4 py-3">
-              <p className="eyebrow">Переход</p>
-              <p className="mt-2 text-sm font-medium">
-                {selectedEdge?.transition_name ?? 'Начальное состояние'}
-              </p>
-              {selectedEdge?.description && (
-                <p className="mt-2 text-xs text-muted">{selectedEdge.description}</p>
-              )}
-              {selectedEdge?.source_reference && (
-                <blockquote className="mt-3 border-l-2 border-bone/50 pl-3 text-xs text-muted">
-                  {selectedEdge.source_reference}
-                </blockquote>
-              )}
-            </div>
-          </div>
-          {steps.length > 0 && (
+          <p className="mt-3 text-xs text-subtle">
+            {pathOnly
+              ? `Показан только выбранный путь: ${route?.nodeIds.length ?? 0} состояний. `
+              : `На карте ${displayGraph?.nodes.length ?? 0} блоков из ${graph.nodes.length} состояний. Нажмите цепочку, чтобы раскрыть её. `}
+            Метки на концах ветвей описывают исход процесса. Проверенные свойства показаны в отчёте.
+          </p>
+          <ProcessNodeDetails graph={graph} node={activeNode} edge={selectedEdge} active={active} />
+          {mode === 'trace' && steps.length > 0 && (
             <div className="mt-4 flex flex-wrap gap-1" aria-label="Шаги трассы">
               {steps.map((item, index) => (
                 <button

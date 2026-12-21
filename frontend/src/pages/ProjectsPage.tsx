@@ -12,11 +12,11 @@ import { ProjectCard } from '../features/projects/ProjectCard'
 import { ProjectFormDialog } from '../features/projects/ProjectFormDialog'
 import { useProjects } from '../features/projects/useProjects'
 import { toUserMessage } from '../lib/errors'
-import { pluralizeProjects } from '../lib/format'
+import { pluralizeChats } from '../lib/format'
 import { ANIMATION, MOTION_MEDIA } from '../lib/motion'
 
 export function ProjectsPage() {
-  useDocumentTitle('Проекты')
+  useDocumentTitle('Чаты')
   const projectsQuery = useProjects()
   const rootRef = useRef<HTMLDivElement>(null)
   const [isDialogOpen, setIsDialogOpen] = useState(false)
@@ -76,12 +76,12 @@ export function ProjectsPage() {
       <div data-page-intro>
         <PageHeader
           eyebrow="Рабочее пространство"
-          title="Проекты"
-          description="Проект хранит требование и его версии. Начните с описания поведения модуля — остальное приложение сделает само."
+          title="Чаты"
+          description="Чат хранит постановку, её версии и результаты проверки. Загрузите файл или опишите процесс текстом."
           actions={
             <Button onClick={handleOpenDialog} className="w-full @lg:w-auto">
               <span className="text-base leading-none">+</span>
-              Новый проект
+              Новый чат
             </Button>
           }
         />
@@ -97,14 +97,14 @@ export function ProjectsPage() {
           <span className="flex size-6 items-center justify-center rounded-full border border-bone/30 bg-bone-soft/50 text-micro font-semibold text-bone">
             {projects.length}
           </span>
-          <span>{pluralizeProjects(projects.length)}</span>
+          <span>{pluralizeChats(projects.length)}</span>
         </div>
       )}
 
       {projectsQuery.isError ? (
         <EmptyState
           icon={<Icon name="alert" className="size-5" />}
-          title="Не удалось загрузить проекты"
+          title="Не удалось загрузить чаты"
           description={toUserMessage(projectsQuery.error)}
           className="flex-1"
           action={
@@ -126,12 +126,12 @@ export function ProjectsPage() {
       {projects.length === 0 && projectsQuery.isSuccess ? (
         <EmptyState
           icon={<Icon name="inbox" className="size-5" />}
-          title="Пока нет ни одного проекта"
-          description="Создайте проект, вставьте текст требования — и сохраните первую версию. Дальше анализ пойдёт по версиям, а не по одному перезаписанному тексту."
+          title="Пока нет ни одного чата"
+          description="Создайте чат, вставьте текст требования — и сохраните первую версию. Дальше анализ пойдёт по версиям, а не по одному перезаписанному тексту."
           className="flex-1"
           action={
             <Button onClick={handleOpenDialog} size="lg">
-              Создать первый проект
+              Создать первый чат
             </Button>
           }
         />

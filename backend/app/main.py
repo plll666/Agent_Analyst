@@ -12,6 +12,7 @@ from app.api import (
     artifacts,
     auth,
     diagnostics,
+    fix_proposals,
     members,
     process_graph,
     profile,
@@ -19,9 +20,12 @@ from app.api import (
     property_results,
     requirement_imports,
 )
+from app.config import get_settings
+from app.database.session import get_database_url
 from app.db import dispose_engine, open_database
 from app.errors import ApiError, install_exception_handlers
 from app.queue import close_queue, open_queue
+from app.services.database_setup import verify_runtime
 from app.services.diagnostics import bind, event, failure
 from app.services.diagnostics import context as diagnostic_context
 
@@ -32,11 +36,17 @@ API_PREFIX = "/api"
 async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
     """Поднять пул БД и брокер, оба закрыть при остановке процесса."""
     logging.getLogger("instructor").setLevel(logging.CRITICAL)
+    get_settings().verify_deployment()
     open_database()
-    await open_queue()
-    yield
-    await close_queue()
-    await dispose_engine()
+    try:
+        await verify_runtime(get_database_url())
+        await open_queue()
+        try:
+            yield
+        finally:
+            await close_queue()
+    finally:
+        await dispose_engine()
 
 
 app = FastAPI(
@@ -88,6 +98,7 @@ install_exception_handlers(app)
 for router in (
     diagnostics.router,
     process_graph.router,
+    fix_proposals.router,
     property_results.router,
     artifacts.router,
     members.router,

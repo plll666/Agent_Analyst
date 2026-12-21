@@ -2,6 +2,7 @@ import { useRef } from 'react'
 import { useGSAP } from '@gsap/react'
 import gsap from 'gsap'
 
+import { Button } from '../../components/Button'
 import { cn } from '../../lib/cn'
 import { formatDateTime, pluralizeRuns } from '../../lib/format'
 import { ANIMATION, MOTION_MEDIA } from '../../lib/motion'
@@ -9,6 +10,9 @@ import type { Verification } from '../../types/api'
 import { VerificationStatusBadge } from './VerificationStatusBadge'
 
 export interface VerificationHistoryProps {
+  hasMore?: boolean | undefined
+  loadingMore?: boolean | undefined
+  onLoadMore?: (() => void) | undefined
   verifications: Verification[]
   selectedId: string | null
   onSelect: (verification: Verification) => void
@@ -18,6 +22,9 @@ export function VerificationHistory({
   verifications,
   selectedId,
   onSelect,
+  hasMore,
+  loadingMore,
+  onLoadMore,
 }: VerificationHistoryProps) {
   const rootRef = useRef<HTMLUListElement>(null)
   useGSAP(
@@ -77,6 +84,7 @@ export function VerificationHistory({
                     : 'border-transparent hover:border-line hover:bg-raised/70',
                 )}
               >
+                {verification.fix_proposal_id && <span className="eyebrow">Проверка правки</span>}
                 <span className="flex items-center justify-between gap-2">
                   <VerificationStatusBadge
                     status={verification.status}
@@ -102,6 +110,17 @@ export function VerificationHistory({
           )
         })}
       </ul>
+      {hasMore && (
+        <Button
+          className="m-3"
+          variant="secondary"
+          size="sm"
+          loading={loadingMore ?? false}
+          onClick={onLoadMore}
+        >
+          Ещё прогоны
+        </Button>
+      )}
     </section>
   )
 }

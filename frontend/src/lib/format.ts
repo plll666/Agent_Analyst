@@ -36,8 +36,8 @@ export const pluralize = (count: number, one: string, few: string, many: string)
   return `${count} ${many}`
 }
 
-export const pluralizeProjects = (count: number): string =>
-  pluralize(count, 'проект', 'проекта', 'проектов')
+export const pluralizeChats = (count: number): string =>
+  pluralize(count, 'чат', 'чата', 'чатов')
 
 export const pluralizeVersions = (count: number): string =>
   pluralize(count, 'версия', 'версии', 'версий')

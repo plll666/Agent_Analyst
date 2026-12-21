@@ -3,43 +3,43 @@ import { describe, expect, it } from 'vitest'
 import {
   formatDuration,
   pluralize,
-  pluralizeProjects,
+  pluralizeChats,
   pluralizeRequirements,
   pluralizeViolations,
 } from './format'
 
 describe('pluralize', () => {
   it('выбирает единственное число для 1', () => {
-    expect(pluralize(1, 'проект', 'проекта', 'проектов')).toBe('1 проект')
+    expect(pluralize(1, 'чат', 'чата', 'чатов')).toBe('1 чат')
   })
 
   it('выбирает форму для 2-4', () => {
-    expect(pluralize(2, 'проект', 'проекта', 'проектов')).toBe('2 проекта')
-    expect(pluralize(4, 'проект', 'проекта', 'проектов')).toBe('4 проекта')
+    expect(pluralize(2, 'чат', 'чата', 'чатов')).toBe('2 чата')
+    expect(pluralize(4, 'чат', 'чата', 'чатов')).toBe('4 чата')
   })
 
   it('выбирает множественное число для 5 и 0', () => {
-    expect(pluralize(5, 'проект', 'проекта', 'проектов')).toBe('5 проектов')
-    expect(pluralize(0, 'проект', 'проекта', 'проектов')).toBe('0 проектов')
+    expect(pluralize(5, 'чат', 'чата', 'чатов')).toBe('5 чатов')
+    expect(pluralize(0, 'чат', 'чата', 'чатов')).toBe('0 чатов')
   })
 
   it('не склоняет числа, оканчивающиеся на 11-14', () => {
-    expect(pluralize(11, 'проект', 'проекта', 'проектов')).toBe('11 проектов')
-    expect(pluralize(12, 'проект', 'проекта', 'проектов')).toBe('12 проектов')
-    expect(pluralize(14, 'проект', 'проекта', 'проектов')).toBe('14 проектов')
+    expect(pluralize(11, 'чат', 'чата', 'чатов')).toBe('11 чатов')
+    expect(pluralize(12, 'чат', 'чата', 'чатов')).toBe('12 чатов')
+    expect(pluralize(14, 'чат', 'чата', 'чатов')).toBe('14 чатов')
   })
 
   it('учитывает последние две цифры при больших числах', () => {
-    expect(pluralize(111, 'проект', 'проекта', 'проектов')).toBe('111 проектов')
-    expect(pluralize(121, 'проект', 'проекта', 'проектов')).toBe('121 проект')
+    expect(pluralize(111, 'чат', 'чата', 'чатов')).toBe('111 чатов')
+    expect(pluralize(121, 'чат', 'чата', 'чатов')).toBe('121 чат')
   })
 })
 
 describe('подписи счётчиков', () => {
-  it('склоняет проекты', () => {
-    expect(pluralizeProjects(1)).toBe('1 проект')
-    expect(pluralizeProjects(3)).toBe('3 проекта')
-    expect(pluralizeProjects(7)).toBe('7 проектов')
+  it('склоняет чаты', () => {
+    expect(pluralizeChats(1)).toBe('1 чат')
+    expect(pluralizeChats(3)).toBe('3 чата')
+    expect(pluralizeChats(7)).toBe('7 чатов')
   })
 
   it('склоняет версии требований', () => {

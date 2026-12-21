@@ -1,9 +1,15 @@
 import { useRef, useState } from 'react'
+import { useQuery } from '@tanstack/react-query'
+import { apiRequest } from '../lib/apiClient'
+import { FixProposalPanel } from '../features/analysis/FixProposalPanel'
+import { decodeProposal } from '../features/analysis/fixProposalApi'
 import { Link, useParams } from 'react-router-dom'
 import { useGSAP } from '@gsap/react'
 import gsap from 'gsap'
 
+import { decodeRequirement, decodeModelVersion, decodeVerification } from '../lib/decode'
 import { useDocumentTitle } from '../lib/useDocumentTitle'
+import { AgentBehaviorGuide } from '../features/analysis/AgentBehaviorGuide'
 import { Icon } from '../components/Icon'
 import { Button } from '../components/Button'
 import { EmptyState } from '../components/EmptyState'
@@ -87,16 +93,52 @@ export function AnalysisPage() {
     reasoningCapability?.available !== false &&
     !reasoningCapability?.always_on &&
     reasoningCapability?.state !== 'UNCONFIGURED'
+  const olderVerification = useQuery({
+    queryKey: ['verification', projectId, selectedVerificationId],
+    queryFn: () =>
+      apiRequest(
+        `/projects/${projectId}/verifications/${selectedVerificationId}`,
+        decodeVerification,
+      ),
+    enabled: Boolean(
+      selectedVerificationId && !verifications.some((item) => item.id === selectedVerificationId),
+    ),
+  })
   const selectedVerification =
     verifications.find((verification) => verification.id === selectedVerificationId) ??
+    olderVerification.data ??
     verifications.at(0) ??
     null
+  const requirementId = selectedVerification?.requirement_id
+  const olderRequirement = useQuery({
+    queryKey: ['requirement', requirementId],
+    queryFn: () => apiRequest(`/requirements/${requirementId}`, decodeRequirement),
+    enabled: Boolean(requirementId && !requirements.some((item) => item.id === requirementId)),
+  })
   const selectedRequirement = selectedVerification?.requirement_id
     ? (requirements.find((requirement) => requirement.id === selectedVerification.requirement_id) ??
+      olderRequirement.data ??
       null)
     : currentRequirement
-  const verificationModel =
-    models.find((model) => model.id === selectedVerification?.model_version_id) ?? null
+  const candidate = useQuery({
+    queryKey: ['fix-proposal', projectId, selectedVerification?.fix_proposal_id],
+    queryFn: () =>
+      apiRequest(
+        `/projects/${projectId}/fix-proposals/${selectedVerification?.fix_proposal_id}`,
+        decodeProposal,
+      ),
+    enabled: Boolean(selectedVerification?.fix_proposal_id),
+  })
+  const requirementText = selectedVerification?.fix_proposal_id
+    ? (candidate.data?.candidate_text ?? null)
+    : (selectedRequirement?.raw_text ?? null)
+  const modelId = selectedVerification?.model_version_id
+  const olderModel = useQuery({
+    queryKey: ['model-version', projectId, modelId],
+    queryFn: () => apiRequest(`/projects/${projectId}/models/${modelId}`, decodeModelVersion),
+    enabled: Boolean(modelId && !models.some((item) => item.id === modelId)),
+  })
+  const verificationModel = models.find((model) => model.id === modelId) ?? olderModel.data ?? null
   const viewedModel = verificationModel
   const analysisEvents = useAnalysisEvents(projectId, selectedVerification)
 
@@ -283,7 +325,7 @@ export function AnalysisPage() {
           className="flex-1"
           action={
             <Link to="/projects">
-              <Button variant="secondary">Вернуться к проектам</Button>
+              <Button variant="secondary">Вернуться к чатам</Button>
             </Link>
           }
         />
@@ -296,12 +338,12 @@ export function AnalysisPage() {
       <div ref={rootRef} className="flex flex-1 flex-col gap-6 lg:gap-8">
         <EmptyState
           icon={<Icon name="alert" className="size-5" />}
-          title="Проект не найден"
+          title="Чат не найден"
           description="Возможно, он удалён или принадлежит другому пользователю"
           className="flex-1"
           action={
             <Link to="/projects">
-              <Button variant="secondary">Вернуться к проектам</Button>
+              <Button variant="secondary">Вернуться к чатам</Button>
             </Link>
           }
         />
@@ -316,6 +358,8 @@ export function AnalysisPage() {
         tab="analysis"
         eyebrow={pluralizeVerifications(verifications.length)}
       />
+
+      <AgentBehaviorGuide />
 
       <div className="grid flex-1 items-stretch gap-5 @4xl:grid-cols-[minmax(0,1fr)_minmax(0,19rem)]">
         <div className="order-1 min-w-0">
@@ -389,13 +433,34 @@ export function AnalysisPage() {
                     }}
                   />
                 ) : null}
+                {selectedVerification.fix_proposal_id && (
+                  <p
+                    role="status"
+                    className="rounded-field border border-bone/30 bg-bone-soft/10 px-4 py-3 text-sm text-muted"
+                  >
+                    Проверка предложенной правки. Текущая постановка изменится только после принятия
+                    в исходном прогоне.
+                    {candidate.data && (
+                      <button
+                        type="button"
+                        className="ml-2 text-bone underline underline-offset-4"
+                        onClick={() =>
+                          setSelectedVerificationId(candidate.data.source_verification_id)
+                        }
+                      >
+                        Открыть исходный прогон
+                      </button>
+                    )}
+                  </p>
+                )}
                 <VerificationOutcome
                   key={selectedVerification.id}
                   verification={selectedVerification}
-                  requirementText={selectedRequirement?.raw_text ?? null}
+                  requirementText={requirementText}
                   isDetailsOpen={isDetailsOpen}
                   onToggleDetails={handleToggleDetails}
                   onAnswer={
+                    !selectedVerification.fix_proposal_id &&
                     project.permissions?.edit_requirements !== false &&
                     currentRequirement?.id === selectedVerification.requirement_id
                       ? (answer) => handleAnswer(selectedVerification.id, answer)
@@ -403,6 +468,20 @@ export function AnalysisPage() {
                   }
                   isAnswering={answerMutation.isPending}
                 />
+                {project.feature_capabilities?.fix_proposals === true &&
+                  !selectedVerification.fix_proposal_id &&
+                  selectedVerification.status === 'PROPERTY_VIOLATED' &&
+                  selectedVerification.counterexample &&
+                  (selectedVerification.root_cause === 'REQUIREMENT_ERROR' ||
+                    selectedVerification.root_cause === 'MISSING_RULE') && (
+                    <FixProposalPanel
+                      key={selectedVerification.id}
+                      projectId={projectId}
+                      verification={selectedVerification}
+                      currentRequirement={currentRequirement}
+                      canEdit={project.permissions?.edit_requirements !== false}
+                    />
+                  )}
               </div>
             )}
           </div>
@@ -477,6 +556,9 @@ export function AnalysisPage() {
 
           <div data-panel className="flex min-h-0 flex-1">
             <VerificationHistory
+              hasMore={verificationsQuery.hasNextPage}
+              loadingMore={verificationsQuery.isFetchingNextPage}
+              onLoadMore={() => void verificationsQuery.fetchNextPage()}
               verifications={verifications}
               selectedId={selectedVerification?.id ?? null}
               onSelect={(verification) => setSelectedVerificationId(verification.id)}
@@ -499,9 +581,6 @@ export function AnalysisPage() {
               stagesUnavailable={analysisEvents.isUnavailable}
               projectId={projectId}
               processGraphEnabled={project.feature_capabilities?.process_graph === true}
-              fixProposalsEnabled={project.feature_capabilities?.fix_proposals === true}
-              currentRequirement={currentRequirement}
-              canEditRequirements={project.permissions?.edit_requirements !== false}
             />
           </div>
         ) : null}

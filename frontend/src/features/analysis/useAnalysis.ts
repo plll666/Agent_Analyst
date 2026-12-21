@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useRef } from 'react'
 
+import { usePagedCollection } from '../../lib/pagination'
 import { useToast } from '../../lib/toastContext'
 import { toUserMessage } from '../../lib/errors'
 import { queryKeys } from '../../lib/queryKeys'
@@ -10,8 +11,8 @@ import {
   answerAnalysis,
   cancelAnalysis,
   fetchLlmCapabilities,
-  fetchModelVersions,
-  fetchVerifications,
+  fetchModelPage,
+  fetchVerificationPage,
   startAnalysis,
 } from './analysisApi'
 import type { StartAnalysisPayload } from './analysisApi'
@@ -28,23 +29,20 @@ export interface AnswerPayload {
 }
 
 export function useModelVersions(projectId: string) {
-  return useQuery({
+  return usePagedCollection({
     queryKey: queryKeys.models(projectId),
-    queryFn: () => fetchModelVersions(projectId),
+    queryFn: (cursor, signal) => fetchModelPage(projectId, cursor, signal),
     enabled: projectId !== '',
   })
 }
 
 export function useVerifications(projectId: string) {
-  return useQuery({
+  return usePagedCollection({
     queryKey: queryKeys.verifications(projectId),
-    queryFn: () => fetchVerifications(projectId),
+    queryFn: (cursor, signal) => fetchVerificationPage(projectId, cursor, signal),
     enabled: projectId !== '',
-    refetchInterval: (query) => {
-      const verifications = query.state.data ?? []
-
-      return hasPendingVerification(verifications) ? POLL_INTERVAL_MS : false
-    },
+    pollInterval: (verifications) =>
+      hasPendingVerification(verifications) ? POLL_INTERVAL_MS : 10000,
   })
 }
 
@@ -127,12 +125,14 @@ export function useAnswerAnalysis(projectId: string) {
         payload.baseRequirementId,
         requests.current.key(payload),
       ),
-    onSuccess: (_, payload) => {
+    onSuccess: async (_, payload) => {
       requests.current.complete(payload)
       void queryClient.invalidateQueries({ queryKey: queryKeys.verifications(projectId) })
       void queryClient.invalidateQueries({ queryKey: queryKeys.models(projectId) })
-      // Ответ становится новой версией требования: список версий тоже устарел.
-      void queryClient.invalidateQueries({ queryKey: queryKeys.requirements(projectId) })
+      await queryClient.invalidateQueries({
+        queryKey: queryKeys.requirements(projectId),
+        refetchType: 'all',
+      })
       push({
         tone: 'info',
         title: 'Уточнение принято',

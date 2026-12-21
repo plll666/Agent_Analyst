@@ -3,8 +3,7 @@
 Каждая ступень перестроения развёрнута вперёд в DAG и ограничена лимитом
 ``max_rebuilds``. При отклонении модели воротами (``self_check``), аудитором
 (``audit``) или объяснением (``AGENT_ERROR``) замечания уходят в следующую
-сборку. Если лимит перестроений исчерпан или модель повторяет ту же ошибку,
-прогон завершается честно без бесконечных циклов.
+сборку. Прогон останавливается при исчерпании лимита или повторении ошибки.
 """
 
 from __future__ import annotations
@@ -27,7 +26,12 @@ from app.agent.budget import (
     AnalysisCancelledError,
     use_analysis_budget,
 )
-from app.agent.errors import LLMError, LLMResponseError, ReasoningUnsupportedError
+from app.agent.errors import (
+    LLMError,
+    LLMResponseError,
+    ReasoningUnsupportedError,
+    public_llm_error,
+)
 from app.agent.explainer import explain_result
 from app.agent.generation import (
     GenerationProfile,
@@ -452,16 +456,16 @@ async def _build(state: CycleState, *, build_index: int) -> dict[str, Any]:
             stage_id,
             state="FAILED",
             reason_code=REASON_REASONING_UNSUPPORTED,
-            message=_short(str(error)),
+            message=_short(public_llm_error(error)),
         )
         return {
             "model": None,
-            "problems": [*problems, str(error)],
+            "problems": [*problems, public_llm_error(error)],
             "reason_code": REASON_REASONING_UNSUPPORTED,
             "route": ROUTE_TO_FAIL,
         }
     except LLMResponseError as error:
-        detail = _short("; ".join(error.problems) or str(error))
+        detail = _short(public_llm_error(error))
         await reporter.finish(
             stage_id,
             state="FAILED",
@@ -470,7 +474,7 @@ async def _build(state: CycleState, *, build_index: int) -> dict[str, Any]:
         )
         return {
             "model": None,
-            "problems": [*problems, *error.problems],
+            "problems": [*problems, public_llm_error(error)],
             "reason_code": REASON_INVALID_RESPONSE,
             "route": ROUTE_TO_FAIL,
         }
@@ -479,11 +483,11 @@ async def _build(state: CycleState, *, build_index: int) -> dict[str, Any]:
             stage_id,
             state="FAILED",
             reason_code=REASON_LLM_UNAVAILABLE,
-            message=_short(str(error)),
+            message=_short(public_llm_error(error)),
         )
         return {
             "model": None,
-            "problems": [*problems, str(error)],
+            "problems": [*problems, public_llm_error(error)],
             "reason_code": REASON_LLM_UNAVAILABLE,
             "route": ROUTE_TO_FAIL,
         }
@@ -582,25 +586,21 @@ async def _audit(state: CycleState, *, attempt: int) -> dict[str, Any]:
             stage_id,
             state="FAILED",
             reason_code=REASON_REASONING_UNSUPPORTED,
-            message=_short(str(error)),
+            message=_short(public_llm_error(error)),
         )
-        report = audit_error_report(str(error), build_index=attempt)
+        report = audit_error_report(public_llm_error(error), build_index=attempt)
         audit_handler = state.get("on_audit")
         if audit_handler is not None:
             await audit_handler(model, report)
         return {
             "model": None,
-            "problems": [*previous, str(error)],
+            "problems": [*previous, public_llm_error(error)],
             "audit_reports": [*reports, report],
             "reason_code": REASON_REASONING_UNSUPPORTED,
             "route": ROUTE_TO_FAIL,
         }
     except (LLMResponseError, LLMError, ValidationError) as error:
-        detail = (
-            "; ".join(error.problems)
-            if isinstance(error, LLMResponseError) and error.problems
-            else str(error)
-        )
+        detail = public_llm_error(error)
         await reporter.finish(
             stage_id,
             state="FAILED",
@@ -773,10 +773,10 @@ async def _explain_node(state: CycleState, *, attempt: int) -> dict[str, Any]:
             stage_id,
             state="FAILED",
             reason_code=REASON_REASONING_UNSUPPORTED,
-            message=_short(str(error)),
+            message=_short(public_llm_error(error)),
         )
         return {
-            "problems": [*previous, str(error)],
+            "problems": [*previous, public_llm_error(error)],
             "reason_code": REASON_REASONING_UNSUPPORTED,
             "route": ROUTE_TO_FAIL,
         }
@@ -958,7 +958,7 @@ async def _explain(
     except ReasoningUnsupportedError:
         raise
     except (LLMError, ValidationError) as error:
-        logger.warning("объяснение контрпримера не получено, остаётся шаблон: %s", error)
+        logger.warning("объяснение контрпримера не получено: %s", public_llm_error(error))
         return result, fallback
     enriched = result.model_copy(update={"related_requirements": answered.related_requirements})
     return enriched, answered.explanation

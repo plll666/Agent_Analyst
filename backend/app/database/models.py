@@ -58,6 +58,17 @@ class User(Base):
     __table_args__ = (Index("ix_users_email_lower", text("lower(email)"), unique=True),)
 
 
+class AuthSession(Base):
+    __tablename__ = "auth_sessions"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (Index("ix_auth_sessions_user_id_expires_at", "user_id", "expires_at"),)
+
+
 class Project(Base):
     __tablename__ = "projects"
 
@@ -167,6 +178,9 @@ class Requirement(Base):
 class ModelVersion(Base):
     __tablename__ = "model_versions"
 
+    fix_proposal_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("fix_proposals.id", use_alter=True), index=True
+    )
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
     project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id"))
     parent_version_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("model_versions.id"))
@@ -191,6 +205,9 @@ class ModelVersion(Base):
 class Verification(Base):
     __tablename__ = "verifications"
 
+    fix_proposal_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("fix_proposals.id", use_alter=True), index=True
+    )
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
     project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id"))
     model_version_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("model_versions.id"))
@@ -311,6 +328,56 @@ class Artifact(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     __table_args__ = (Index("ix_artifacts_project_kind", "project_id", "kind"),)
+
+
+class FixProposal(Base):
+    __tablename__ = "fix_proposals"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id"))
+    source_verification_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("verifications.id"))
+    source_requirement_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("requirements.id"))
+    source_model_version_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("model_versions.id"))
+    source_property_result_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("property_results.id")
+    )
+    parent_proposal_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("fix_proposals.id"))
+    property_id: Mapped[str] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(24))
+    payload: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    generation_config: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    validation_outcome: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    validation_verification_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("verifications.id")
+    )
+    accepted_requirement_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("requirements.id"))
+    created_by: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"))
+    requested_by: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"))
+    delivery_seq: Mapped[int] = mapped_column(Integer, server_default=text("0"))
+    lease_token: Mapped[uuid.UUID | None] = mapped_column()
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    deadline_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('GENERATING','READY','GENERATION_FAILED','VALIDATING',"
+            "'VALIDATED','ACCEPTED','REJECTED')",
+            name="fix_proposal_status",
+        ),
+        Index(
+            "uq_fix_proposals_source_property",
+            "source_verification_id",
+            "source_model_version_id",
+            "property_id",
+            unique=True,
+            postgresql_where=text("parent_proposal_id IS NULL"),
+        ),
+        Index("ix_fix_proposals_parent", "parent_proposal_id"),
+        Index("ix_fix_proposals_project_created", "project_id", "created_at"),
+        Index("ix_fix_proposals_status_deadline", "status", "deadline_at"),
+    )
 
 
 class RunDelivery(Base):

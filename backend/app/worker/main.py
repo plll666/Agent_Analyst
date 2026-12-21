@@ -40,7 +40,9 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.agent.auditor import AuditReport as AgentAuditReport
 from app.agent.budget import AnalysisBudget
+from app.agent.errors import public_llm_error
 from app.agent.explainer import explain_result
+from app.agent.fix_proposals import validate_fix_proposal
 from app.agent.llm import LLMClient, LLMError, LLMSettings, OpenAILLMClient, client_from_env
 from app.agent.orchestrator import (
     ENGINE_WHEN_AGENT_FAILED,
@@ -56,8 +58,14 @@ from app.agent.stages import (
 )
 from app.agent.telemetry import CallTrace, active_trace
 from app.config import get_settings
-from app.database.models import RunDelivery, Verification, VerificationEvent, WorkerState
-from app.database.session import create_engine_and_sessionmaker
+from app.database.models import (
+    FixProposal,
+    RunDelivery,
+    Verification,
+    VerificationEvent,
+    WorkerState,
+)
+from app.database.session import create_engine_and_sessionmaker, get_database_url
 from app.domain.audit import AuditReport as StoredAuditReport
 from app.domain.behavioral_model import BehavioralModel, Property
 from app.domain.explanation import summary_for
@@ -76,6 +84,8 @@ from app.domain.verification import (
     VerificationStatus,
 )
 from app.repositories import runs
+from app.services import proposals
+from app.services.database_setup import verify_runtime
 from app.services.diagnostics import (
     bind as diagnostic_bind,
 )
@@ -105,6 +115,7 @@ from app.worker.artifacts import (
 )
 from app.worker.leases import LeaseLostError, ownership, session_scope
 from app.worker.model_checker import EngineSettings, ModelChecker
+from app.worker.proposals import automatically_request, generate_proposal, sweep_proposals
 from app.worker.repository import (
     AnalysisContext,
     RunContext,
@@ -144,9 +155,7 @@ _SWEEP_TASK_KEY = "pending_sweep_task"
 _SWEEP_INTERVAL_SECONDS = 30.0
 # Свежий прогон не трогаем: постановка задачи ещё в полёте после коммита.
 _SWEEP_MIN_AGE_SECONDS = 45.0
-# Граница перевода «зависшего» прогона в ENGINE_ERROR. Должна превышать
-# job_timeout (900 с): честно живая задача длинной LLM-итерации умирает в
-# arq раньше, поэтому порог берём с запасом.
+# Порог ENGINE_ERROR выше job_timeout (900 с), чтобы не считать активную задачу зависшей.
 _SWEEP_DEADLINE_SECONDS = 2 * 900.0
 
 
@@ -194,9 +203,12 @@ async def run_analysis(
     identifier = uuid.UUID(verification_id)
     sessions = ctx[_SESSIONS_KEY]
     try:
-        return await _run_cancellable(
+        result = await _run_cancellable(
             sessions, identifier, _run_agent_iteration(ctx, identifier, reasoning)
         )
+        ownership.set(None)
+        await automatically_request(ctx, identifier)
+        return result
     except (CheckBehaviorError, LeaseLostError):
         raise
     except (asyncio.CancelledError, TimeoutError):
@@ -238,17 +250,34 @@ async def _run_agent_iteration(
         expected_key = stored_run.input_key
         snapshot = stored_run.run_config
         deadline_at = stored_run.deadline_at
+        proposal = None
+        source = None
+        draft = None
+        if stored_run.fix_proposal_id:
+            proposal = await session.get(FixProposal, stored_run.fix_proposal_id)
+            if proposal is None or proposal.validation_verification_id != identifier:
+                raise CheckBehaviorError("Предложение не связано с этим прогоном")
+            source_run = await session.get(Verification, proposal.source_verification_id)
+            assert source_run is not None
+            source = await proposals.source_for(
+                session, source_run, proposal.source_property_result_id
+            )
+            draft = proposals.verified_candidate(proposal, source.requirement)
     if expected_key and context.requirement_id and context.requirement_text:
         if (
             not snapshot
             or not executable_snapshot(snapshot)
             or not await _engine_binary_available(EngineSettings.from_env())
-            or analysis_input_key(
-                project_id=context.project_id,
-                requirement_id=context.requirement_id,
-                requirement_text=context.requirement_text,
-                reasoning=reasoning,
-                snapshot=snapshot,
+            or (
+                proposals.validation_key(snapshot, proposal, context.requirement_text, reasoning)
+                if proposal is not None
+                else analysis_input_key(
+                    project_id=context.project_id,
+                    requirement_id=context.requirement_id,
+                    requirement_text=context.requirement_text,
+                    reasoning=reasoning,
+                    snapshot=snapshot,
+                )
             )
             != expected_key
         ):
@@ -457,19 +486,40 @@ async def _run_agent_iteration(
         if deadline_at
         else None
     )
+    validation_outcome = None
     try:
-        iteration = await run_iteration(
-            client=client,
-            requirement_text=context.requirement_text,
-            check_property=check_property,
-            limits=limits,
-            on_audit=on_audit,
-            reasoning=reasoning,
-            emit_stage=emit_stage,
-            generation=generation,
-            reasoning_plan=reasoning_plan,
-            budget=budget,
-        )
+        if proposal is not None:
+            assert draft is not None and source is not None
+            validation = await validate_fix_proposal(
+                client=client,
+                proposal=draft,
+                original_requirement=source.requirement.raw_text,
+                original_property=source.property,
+                original_result=source.result,
+                check_property=check_property,
+                limits=limits,
+                on_audit=on_audit,
+                reasoning=reasoning,
+                emit_stage=emit_stage,
+                generation=generation,
+                reasoning_plan=reasoning_plan,
+                budget=budget,
+            )
+            iteration = validation.iteration
+            validation_outcome = validation.outcome.as_dict()
+        else:
+            iteration = await run_iteration(
+                client=client,
+                requirement_text=context.requirement_text,
+                check_property=check_property,
+                limits=limits,
+                on_audit=on_audit,
+                reasoning=reasoning,
+                emit_stage=emit_stage,
+                generation=generation,
+                reasoning_plan=reasoning_plan,
+                budget=budget,
+            )
     finally:
         try:
             if owned_client is not None:
@@ -496,6 +546,15 @@ async def _run_agent_iteration(
             row.reason_code = "STORAGE_UNAVAILABLE"
         await _finalize_crashed(sessionmaker, identifier, "Обязательные артефакты не сохранены")
         return str(VerificationStatus.ENGINE_ERROR)
+    if proposal is not None and validation_outcome is not None:
+        async with session_scope(sessionmaker) as session:
+            record = await session.get(FixProposal, proposal.id, with_for_update=True)
+            if (
+                record
+                and record.status == "VALIDATING"
+                and record.validation_verification_id == identifier
+            ):
+                record.validation_outcome = validation_outcome
     if iteration.result is not None:
         await save_result(sessionmaker, context, iteration.result, iteration.explanation)
 
@@ -1038,7 +1097,7 @@ async def _explain(
             attempts=ctx.get("explanation_attempts", LLMSettings.from_env().max_attempts),
         )
     except (LLMError, ValidationError) as error:
-        logger.warning("объяснение контрпримера не получено, остаётся шаблон: %s", error)
+        logger.warning("объяснение контрпримера не получено: %s", public_llm_error(error))
         return result, fallback
     enriched = result.model_copy(update={"related_requirements": answered.related_requirements})
     return enriched, answered.explanation
@@ -1106,7 +1165,7 @@ async def _sweep_pending(ctx: dict[str, Any]) -> int:
             handled += 1
             logger.info("прогон %s перевставлен: задача прогона %s", job_id, job_status)
 
-    return handled
+    return handled + await sweep_proposals(ctx)
 
 
 async def _pending_rows(
@@ -1214,7 +1273,13 @@ async def startup(ctx: dict[str, Any]) -> None:
     дедлайн зависят от ``job_timeout``, а не от типа задачи.
     """
     logging.getLogger("instructor").setLevel(logging.CRITICAL)
+    get_settings().verify_deployment()
     engine, sessionmaker = create_engine_and_sessionmaker()
+    try:
+        await verify_runtime(get_database_url())
+    except BaseException:
+        await engine.dispose()
+        raise
     ctx["db_engine"] = engine
     ctx[_SESSIONS_KEY] = sessionmaker
     ctx[_ENGINE_KEY] = ModelChecker(EngineSettings.from_env())
@@ -1245,7 +1310,7 @@ async def shutdown(ctx: dict[str, Any]) -> None:
 class WorkerSettings:
     """Настройки arq. Загружаются командой `arq app.worker.main.WorkerSettings`."""
 
-    functions: list[Any] = [ping, run_analysis, check_behavior]
+    functions: list[Any] = [ping, run_analysis, check_behavior, generate_proposal]
     on_startup = startup
     on_shutdown = shutdown
     redis_settings = RedisSettings.from_dsn(REDIS_URL)

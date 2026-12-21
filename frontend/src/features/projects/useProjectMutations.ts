@@ -13,7 +13,7 @@ export function useCreateProject() {
     mutationFn: (payload: ProjectPayload) => createProject(payload),
     onSuccess: (project) => {
       void queryClient.invalidateQueries({ queryKey: queryKeys.projects })
-      push({ tone: 'success', title: 'Проект создан', description: project.name })
+      push({ tone: 'success', title: 'Чат создан', description: project.name })
     },
   })
 }
@@ -27,7 +27,7 @@ export function useUpdateProject(projectId: string) {
     onSuccess: (project) => {
       void queryClient.invalidateQueries({ queryKey: queryKeys.projects })
       void queryClient.invalidateQueries({ queryKey: queryKeys.project(projectId) })
-      push({ tone: 'success', title: 'Проект обновлён', description: project.name })
+      push({ tone: 'success', title: 'Чат обновлён', description: project.name })
     },
   })
 }

@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, File, UploadFile
 from fastapi.responses import Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.import_route import ImportRoute
 from app.api.projects import _owned_project
 from app.auth import get_current_user
 from app.config import get_settings
@@ -28,7 +29,7 @@ from app.services.storage import (
     read_object,
 )
 
-router = APIRouter(tags=["requirement-imports"])
+router = APIRouter(tags=["requirement-imports"], route_class=ImportRoute)
 
 
 def _out(record: RequirementImport) -> dict[str, Any]:

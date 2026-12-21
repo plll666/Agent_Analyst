@@ -15,5 +15,6 @@ export function useProject(projectId: string) {
     queryKey: queryKeys.project(projectId),
     queryFn: () => fetchProject(projectId),
     enabled: projectId !== '',
+    refetchInterval: 10000,
   })
 }

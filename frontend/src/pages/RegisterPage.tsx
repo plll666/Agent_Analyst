@@ -68,7 +68,7 @@ export function RegisterPage() {
   return (
     <AuthLayout
       headline="Начните с текста требования"
-      subline="Проект — это один анализируемый модуль. Внутри него хранится требование и его версии, чтобы к каждому прогону модели можно было вернуться."
+      subline="В чате хранится постановка, её версии и результаты проверки. Загрузите файл или опишите процесс текстом."
       highlights={[
         'Регистрация занимает меньше минуты',
         'Требования и версии приватны по умолчанию',
@@ -84,7 +84,7 @@ export function RegisterPage() {
       }
     >
       <h2 className="text-xl font-semibold tracking-tight">Регистрация</h2>
-      <p className="mt-1.5 text-sm text-muted">Создайте аккаунт и первый проект</p>
+      <p className="mt-1.5 text-sm text-muted">Создайте аккаунт и первый чат</p>
 
       <form className="mt-6 space-y-4" onSubmit={(event) => void handleSubmit(event)} noValidate>
         <Field id="display-name" label="Имя" hint="Необязательно">

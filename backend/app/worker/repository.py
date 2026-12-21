@@ -18,7 +18,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.database.models import Artifact, ModelVersion, Requirement, Verification
+from app.database.models import Artifact, FixProposal, ModelVersion, Requirement, Verification
 from app.domain.audit import AuditReport
 from app.domain.behavioral_model import BehavioralModel, schema_hash
 from app.domain.verification import (
@@ -99,7 +99,15 @@ async def save_audited_model(
             or run.requirement_id != source.id
         ):
             raise ValueError("Audit source does not belong to the run")
-        checked = report.checked(source.raw_text, model)
+        text = source.raw_text
+        if run.fix_proposal_id:
+            from app.services.proposals import verified_candidate
+
+            proposal = await session.get(FixProposal, run.fix_proposal_id)
+            if proposal is None or proposal.validation_verification_id != run.id:
+                raise ValueError("Candidate is not bound to this validation")
+            text = verified_candidate(proposal, source).candidate_text or ""
+        checked = report.checked(text, model)
         payload = checked.model_dump(mode="json")
         if checked.status == "ERROR":
             payload["error_detail"] = "Семантический аудит не завершён"
@@ -130,6 +138,7 @@ async def save_audited_model(
         )
         if record is None:
             raise VerificationNotFoundError("Audit project is unavailable")
+        record.fix_proposal_id = run.fix_proposal_id
         session.add(
             ModelAudit(
                 id=uuid.uuid5(run.id, f"audit/{build_index}"),
@@ -172,15 +181,30 @@ async def load_analysis_context(
         requirement = await _requirement(session, record.project_id, record.requirement_id)
         parent = await session.scalar(
             select(ModelVersion.id)
-            .where(ModelVersion.project_id == record.project_id)
+            .where(
+                ModelVersion.project_id == record.project_id, ModelVersion.fix_proposal_id.is_(None)
+            )
             .order_by(ModelVersion.version.desc())
             .limit(1)
         )
+        text = requirement.raw_text if requirement else None
+        if record.fix_proposal_id:
+            from app.services.proposals import verified_candidate
+
+            proposal = await session.get(FixProposal, record.fix_proposal_id)
+            if (
+                proposal is None
+                or requirement is None
+                or proposal.validation_verification_id != record.id
+            ):
+                raise ValueError("Candidate validation source is unavailable")
+            text = verified_candidate(proposal, requirement).candidate_text
+            parent = proposal.source_model_version_id
     return AnalysisContext(
         verification_id=record.id,
         project_id=record.project_id,
         requirement_id=requirement.id if requirement is not None else None,
-        requirement_text=requirement.raw_text if requirement is not None else None,
+        requirement_text=text,
         model_version_id=record.model_version_id,
         parent_model_version_id=parent,
     )

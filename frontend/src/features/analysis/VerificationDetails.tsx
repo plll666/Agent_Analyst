@@ -1,13 +1,12 @@
 import { Badge } from '../../components/Badge'
 import { formatDateTime, formatDuration } from '../../lib/format'
-import type { AnalysisStage, ModelVersion, Requirement, Verification } from '../../types/api'
+import type { AnalysisStage, ModelVersion, Verification } from '../../types/api'
 import { AnalysisStageList } from './AnalysisProgress'
 import { CounterexampleSteps } from './CounterexampleSteps'
 import { ModelView } from './ModelView'
 import { PROPERTY_TYPE_LABELS } from './verificationStatus'
 import { ArtifactExplorer } from './ArtifactExplorer'
 import { ProcessMap } from './ProcessMap'
-import { FixProposalPanel } from './FixProposalPanel'
 import { ReportInsights } from './ReportInsights'
 
 const SECTION_TITLE_CLASS = 'eyebrow'
@@ -20,9 +19,6 @@ export interface VerificationDetailsProps {
   stagesUnavailable: boolean
   projectId: string
   processGraphEnabled: boolean
-  fixProposalsEnabled: boolean
-  currentRequirement: Requirement | null
-  canEditRequirements: boolean
 }
 
 export function VerificationDetails({
@@ -33,9 +29,6 @@ export function VerificationDetails({
   stagesUnavailable,
   projectId,
   processGraphEnabled,
-  fixProposalsEnabled,
-  currentRequirement,
-  canEditRequirements,
 }: VerificationDetailsProps) {
   const { statistics } = verification
 
@@ -206,18 +199,6 @@ export function VerificationDetails({
           modelId={modelVersion.id}
           verificationId={verification.id}
           propertyResultsEnabled={verification.report_capabilities?.property_results === true}
-        />
-      ) : null}
-      {fixProposalsEnabled &&
-      verification.status === 'PROPERTY_VIOLATED' &&
-      verification.counterexample &&
-      (verification.root_cause === 'REQUIREMENT_ERROR' ||
-        verification.root_cause === 'MISSING_RULE') ? (
-        <FixProposalPanel
-          projectId={projectId}
-          verification={verification}
-          currentRequirement={currentRequirement}
-          canEdit={canEditRequirements}
         />
       ) : null}
       <ArtifactExplorer projectId={projectId} verification={verification} />
