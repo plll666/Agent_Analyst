@@ -127,7 +127,7 @@ CI ([`.github/workflows/checks.yml`](.github/workflows/checks.yml)) — три j
 1. **backend** — Ruff, mypy, миграции, pytest на изолированной PostgreSQL/Redis
    с настоящим TLC (`tla2tools.jar`);
 2. **frontend** — TypeScript, ESLint, vitest, production-сборка;
-3. **browser-acceptance** — браузерные E2E через `scripts/acceptance.py`:
+3. **browser-acceptance** — браузерные E2E через `backend/tests/e2e/run.py`:
    PostgreSQL, Redis, собранный MinIO, TLC и тестовый HTTP-провайдер LLM.
 
 Состояние на 15–16 декабря 2026: **612** backend-тестов, **138** frontend-тестов,
@@ -176,10 +176,7 @@ CI ([`.github/workflows/checks.yml`](.github/workflows/checks.yml)) — три j
 ```
 backend/               FastAPI: API, агент, воркер, миграции (Dockerfile: api, worker)
 frontend/              React SPA (Vite, Tailwind), Playwright E2E
-scripts/               служебные скрипты: стенд приёмки, сидирование, демо-PDF
 presentation/          материалы защиты: презентация, скриншоты, артефакты прогона
-examples/              примеры текстов требований для демонстрации
-output/pdf/            PDF, сгенерированные из examples/
 infrastructure/        сборка образа MinIO
 docs/customer_tests/   исходные PDF примеры
 .github/workflows/     CI

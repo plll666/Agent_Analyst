@@ -115,7 +115,7 @@ jobs:
       - run: GOBIN=/tmp/acceptance-tools go install github.com/minio/minio@RELEASE.2025-10-15T17-29-55Z
       - run: GOBIN=/tmp/acceptance-tools go install github.com/minio/mc@RELEASE.2025-08-13T08-35-41Z
       - run: curl --fail --location --retry 3 https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar --output /tmp/tla2tools.jar
-      - run: MINIO_MC_BINARY=/tmp/acceptance-tools/mc TLA_TOOLS_JAR=/tmp/tla2tools.jar python3 scripts/acceptance.py --existing-services --minio-binary /tmp/acceptance-tools/minio
+      - run: MINIO_MC_BINARY=/tmp/acceptance-tools/mc TLA_TOOLS_JAR=/tmp/tla2tools.jar python3 backend/tests/e2e/run.py --existing-services --minio-binary /tmp/acceptance-tools/minio
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
