@@ -96,7 +96,10 @@ test('PDF → версия → реальный TLC → аудит, карта �
   await start(page)
   await finished(request, id)
   await expect(page.getByRole('heading', { name: 'Найдено нарушение', exact: true })).toBeVisible()
-  await page.getByRole('button', { name: 'Показать технические детали', exact: true }).click()
+  await page
+    .getByRole('region', { name: 'Результат анализа', exact: true })
+    .getByRole('button', { name: 'Показать технические детали', exact: true })
+    .click()
   await expect(page.getByRole('heading', { name: 'Аудит покрытия' })).toBeVisible()
   await expect(page.getByText('PASSED', { exact: true })).toBeVisible()
   await expect(page.getByRole('region', { name: 'Текст артефакта' })).toContainText('MODULE')

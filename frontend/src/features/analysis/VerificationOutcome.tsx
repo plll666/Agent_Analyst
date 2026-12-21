@@ -135,7 +135,10 @@ export function VerificationOutcome({
   const showsQuestion = verification.question !== null && !isAgentMisread
 
   return (
-    <section className="flex h-full flex-col gap-6 rounded-card border border-line bg-surface/70 p-6 shadow-card @lg:p-8">
+    <section
+      aria-label="Результат анализа"
+      className="flex h-full flex-col gap-6 rounded-card border border-line bg-surface/70 p-6 shadow-card @lg:p-8"
+    >
       <header className="flex flex-col gap-3">
         <div className="flex flex-wrap items-center gap-3">
           <VerificationStatusBadge
