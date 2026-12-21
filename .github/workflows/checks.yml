@@ -120,4 +120,8 @@ jobs:
         if: failure()
         with:
           name: browser-acceptance-failure
-          path: .test-artifacts/
+          include-hidden-files: true
+          path: |
+            .test-artifacts/browser/
+            .test-artifacts/playwright-report/
+            .test-artifacts/stack/frontend.log

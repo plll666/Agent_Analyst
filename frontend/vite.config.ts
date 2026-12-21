@@ -6,6 +6,7 @@ const apiProxy = process.env.VITE_API_PROXY ?? 'http://localhost:8000'
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
+  optimizeDeps: { include: ['elkjs/lib/elk.bundled.js'] },
   worker: { format: 'es' },
   server: {
     host: true,
