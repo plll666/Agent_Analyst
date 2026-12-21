@@ -159,15 +159,7 @@ CI ([`.github/workflows/checks.yml`](.github/workflows/checks.yml)) — три j
 - Живые прогоны зависят от внешнего провайдера LLM и могут упираться в его
   таймауты; сквозные E2E используют детерминированный тестовый провайдер.
 
-## Материалы защиты проекта
-
-- [`presentation/agent-analyst-defense.bento.html`](presentation/agent-analyst-defense.bento.html) —
-  презентация защиты, открывается в браузере без установки.
-- [`presentation/demo/`](presentation/demo/) — артефакты реального прогона:
-  спецификация `Model.tla` с `Model.cfg`, вывод TLC, данные прогона
-  `dag-run.json`, снимок модели.
-- [`presentation/assets/`](presentation/assets/) — скриншоты интерфейса для
-  демо-слайдов.
+## Примеры требований
 - [`docs/customer_tests/`](docs/customer_tests/) — исходные PDF примеры
   постановок для проверки.
 
@@ -176,7 +168,6 @@ CI ([`.github/workflows/checks.yml`](.github/workflows/checks.yml)) — три j
 ```
 backend/               FastAPI: API, агент, воркер, миграции (Dockerfile: api, worker)
 frontend/              React SPA (Vite, Tailwind), Playwright E2E
-presentation/          материалы защиты: презентация, скриншоты, артефакты прогона
 infrastructure/        сборка образа MinIO
 docs/customer_tests/   исходные PDF примеры
 .github/workflows/     CI

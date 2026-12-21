@@ -26,8 +26,9 @@ from app.domain.verification import VerificationResult, VerificationStatus
 from app.worker.model_checker import EngineSettings, ModelChecker
 from tests.worker.support import JAR, requires_java
 
-EXAMPLES = Path(__file__).resolve().parents[3] / "examples" / "defense"
-CASE_TEXT = (EXAMPLES / "01-conflict.txt").read_text().strip()
+CASE_TEXT = (Path(__file__).parent / "fixtures" / "cancelled_request.txt").read_text(
+    encoding="utf-8"
+).strip()
 ANSWER_TEXT = (
     "Пункт 4 заменяется новым правилом: бухгалтерия может исполнить только согласованную "
     "заявку с включённым признаком согласования, выключенным признаком отмены и выключенным "
