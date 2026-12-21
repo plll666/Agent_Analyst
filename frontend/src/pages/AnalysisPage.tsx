@@ -454,7 +454,7 @@ export function AnalysisPage() {
                   </p>
                 )}
                 <VerificationOutcome
-                  key={selectedVerification.id}
+                  key={`outcome-${selectedVerification.id}`}
                   verification={selectedVerification}
                   requirementText={requirementText}
                   isDetailsOpen={isDetailsOpen}
@@ -475,7 +475,7 @@ export function AnalysisPage() {
                   (selectedVerification.root_cause === 'REQUIREMENT_ERROR' ||
                     selectedVerification.root_cause === 'MISSING_RULE') && (
                     <FixProposalPanel
-                      key={selectedVerification.id}
+                      key={`proposal-${selectedVerification.id}`}
                       projectId={projectId}
                       verification={selectedVerification}
                       currentRequirement={currentRequirement}
